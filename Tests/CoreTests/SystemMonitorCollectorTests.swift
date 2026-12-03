@@ -62,6 +62,30 @@ final class SystemMonitorCollectorTests: XCTestCase {
         XCTAssertEqual(coverage.departedCount, 0)
     }
 
+    func testMissingNetworkRowGetsIdleZeroOnlyWhenProcessLifetimeCoversInterval() {
+        let interval = DateInterval(start: Date(timeIntervalSince1970: 1_800_000_000),
+                                    end: Date(timeIntervalSince1970: 1_800_000_001))
+        let alreadyRunning = ProcessIdentity(
+            pid: 88, startTime: .init(secondsSinceEpoch: 1_799_999_999, microseconds: 0))
+        let bornDuringInterval = ProcessIdentity(
+            pid: 89, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 500_000))
+        let bornAfterCapture = ProcessIdentity(
+            pid: 90, startTime: .init(secondsSinceEpoch: 1_800_000_002, microseconds: 0))
+
+        let establishedZero = SystemMonitorCollector.idleNetworkReading(
+            for: alreadyRunning, interval: interval, timestamp: interval.end)
+        XCTAssertEqual(establishedZero.value, 0)
+        XCTAssertEqual(establishedZero.measurementInterval, interval)
+
+        for identity in [bornDuringInterval, bornAfterCapture] {
+            let unavailable = SystemMonitorCollector.idleNetworkReading(
+                for: identity, interval: interval, timestamp: interval.end.addingTimeInterval(0.1))
+            XCTAssertNil(unavailable.value)
+            XCTAssertEqual(unavailable.unavailableReason, .notCollected)
+            XCTAssertEqual(unavailable.detail, "Process began after the network measurement interval.")
+        }
+    }
+
     func testProcessNameUsesExecutableLastComponentInsteadOfTruncatedKernelName() {
         let path = "/Applications/Long Application Name Studio.app/Contents/MacOS/Long Application Name Studio"
         XCTAssertEqual(SystemMonitorCollector.processName(executablePath: path, kernelName: "Long Applicatio"),
@@ -305,6 +329,30 @@ final class SystemMonitorCollectorTests: XCTestCase {
 
         XCTAssertNil(reading.value)
         XCTAssertEqual(reading.unavailableReason, .notCollected)
+    }
+
+    func testUnverifiedNetworkAttributionRemainsUnavailableInProcessGroup() throws {
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let identity = ProcessIdentity(pid: 88, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 0))
+        let unavailable = MetricReading(unavailable: .bytesPerSecond, timestamp: timestamp,
+                                        reason: .collectionFailed,
+                                        detail: "Process network traffic could not be assigned to a verified lifetime.")
+        let zero = MetricReading(value: 0, unit: .percent, timestamp: timestamp)
+        let bytes = MetricReading(value: 0, unit: .bytes, timestamp: timestamp)
+        let process = ProcessSnapshot(
+            id: identity, parentIdentity: nil, childIdentities: [], name: "Example", executablePath: nil,
+            ownerUID: UInt32(getuid()), isCurrentUser: true, cpuPercent: zero, memoryBytes: bytes,
+            diskReadBytesPerSecond: unavailable, diskWriteBytesPerSecond: unavailable,
+            diskReadTotalBytes: bytes, diskWriteTotalBytes: bytes,
+            advancedMetrics: [.processNetworkReceive: unavailable, .processNetworkTransmit: unavailable])
+
+        let group = try XCTUnwrap(SystemMonitorCollector.groupProcessesForTesting([process], timestamp: timestamp).first)
+
+        XCTAssertNil(group.networkReceiveBytesPerSecond.value)
+        XCTAssertEqual(group.networkReceiveBytesPerSecond.unavailableReason, .collectionFailed)
+        XCTAssertEqual(group.networkReceiveBytesPerSecond.detail,
+                       "Process network traffic could not be assigned to a verified lifetime.")
+        XCTAssertEqual(group.networkTransmitBytesPerSecond.unavailableReason, .collectionFailed)
     }
 
     func testRepeatedCollectKeepsCurrentProcessFootprintReadable() async {

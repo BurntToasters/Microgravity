@@ -18,17 +18,19 @@ public enum MonitoringHistoryError: LocalizedError, Equatable {
     }
 }
 
-/// Local-day arithmetic for history buckets. A `day_start` is the local midnight that opens the day,
-/// so 23- and 25-hour daylight-saving days are sliced at real local midnights.
+/// Local-day arithmetic for history buckets. Persisted keys are timezone-free Gregorian date labels;
+/// display and interval slicing use the active local midnight, including 23- and 25-hour DST days.
 struct HistoryDayCalendar: Sendable {
     private let fixedTimeZone: TimeZone?
+    private let timeZoneProvider: (@Sendable () -> TimeZone)?
     private var timeZone: TimeZone
     private var calendar: Calendar
 
     /// A fixed zone is used as given (tests). Nil follows the system zone, re-read on each use.
-    init(timeZone: TimeZone? = nil) {
-        let zone = timeZone ?? TimeZone.current
+    init(timeZone: TimeZone? = nil, timeZoneProvider: (@Sendable () -> TimeZone)? = nil) {
+        let zone = timeZone ?? timeZoneProvider?() ?? TimeZone.current
         fixedTimeZone = timeZone
+        self.timeZoneProvider = timeZoneProvider
         self.timeZone = zone
         calendar = Self.makeCalendar(zone)
     }
@@ -37,7 +39,8 @@ struct HistoryDayCalendar: Sendable {
     mutating func current() -> Calendar {
         // `TimeZone.current` is cached by Foundation after first use; the autoupdating zone follows a
         // system time-zone change (travel, manual change) while the app keeps running.
-        let zone = fixedTimeZone ?? TimeZone(identifier: TimeZone.autoupdatingCurrent.identifier) ?? TimeZone.current
+        let zone = fixedTimeZone ?? timeZoneProvider?()
+            ?? TimeZone(identifier: TimeZone.autoupdatingCurrent.identifier) ?? TimeZone.current
         if zone.identifier != timeZone.identifier {
             timeZone = zone
             calendar = Self.makeCalendar(zone)
@@ -52,6 +55,21 @@ struct HistoryDayCalendar: Sendable {
     static func dayStart(_ dayStart: Date, addingDays days: Int, in calendar: Calendar) -> Date {
         calendar.date(byAdding: .day, value: days, to: dayStart)
             ?? dayStart.addingTimeInterval(TimeInterval(days) * 86_400)
+    }
+
+    static func dayKey(containing date: Date, in calendar: Calendar) -> Int64 {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return Int64(components.year ?? 1970) * 10_000
+            + Int64(components.month ?? 1) * 100
+            + Int64(components.day ?? 1)
+    }
+
+    static func dayStart(forKey key: Int64, in calendar: Calendar) -> Date {
+        let year = Int(key / 10_000)
+        let month = Int((key / 100) % 100)
+        let day = Int(key % 100)
+        let date = calendar.date(from: DateComponents(year: year, month: month, day: day)) ?? .distantPast
+        return dayStart(containing: date, in: calendar)
     }
 
     private static func makeCalendar(_ zone: TimeZone) -> Calendar {
@@ -70,7 +88,7 @@ struct HistoryDayCalendar: Sendable {
 /// `flushInterval` seconds of sample time, or when `flush()` is called. Summaries
 /// include the buffered totals, so readers always see the latest samples.
 public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
-    public static let schemaVersion: Int32 = 6
+    public static let schemaVersion: Int32 = 8
     public static let retentionDays = 30
     static let maximumRememberedMeasurementIntervalsPerStream = 128
     /// Buffered totals reach SQLite at most this often while samples are arriving.
@@ -80,7 +98,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
 
     private static let dailyTotalsCreateSQL = """
     CREATE TABLE IF NOT EXISTS daily_totals (
-        day_start INTEGER PRIMARY KEY NOT NULL,
+        day_key INTEGER PRIMARY KEY NOT NULL,
         cpu_seconds REAL,
         disk_read_bytes INTEGER,
         disk_write_bytes INTEGER,
@@ -93,6 +111,26 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     """
 
     private static let applicationDailyTotalsCreateSQL = """
+    CREATE TABLE IF NOT EXISTS application_daily_totals (
+        day_key INTEGER NOT NULL,
+        application_id TEXT NOT NULL,
+        application_name TEXT NOT NULL,
+        executable_path TEXT,
+        association TEXT NOT NULL,
+        cpu_seconds REAL,
+        disk_read_bytes INTEGER,
+        disk_write_bytes INTEGER,
+        network_receive_bytes INTEGER,
+        network_transmit_bytes INTEGER,
+        sample_count INTEGER NOT NULL DEFAULT 0,
+        gaps INTEGER NOT NULL DEFAULT 0,
+        counter_resets INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(day_key, application_id)
+    )
+    """
+
+    /// Schema used only while importing databases whose daily columns stored local-midnight timestamps.
+    private static let legacyApplicationDailyTotalsCreateSQL = """
     CREATE TABLE IF NOT EXISTS application_daily_totals (
         day_start INTEGER NOT NULL,
         application_id TEXT NOT NULL,
@@ -140,19 +178,20 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     private static let historyResetStateCreateSQL = """
     CREATE TABLE IF NOT EXISTS history_reset_state (
         state_id INTEGER PRIMARY KEY CHECK(state_id = 1),
-        reset_timestamp REAL NOT NULL
+        reset_timestamp REAL NOT NULL,
+        reset_generation INTEGER NOT NULL DEFAULT 0
     )
     """
 
-    /// Columns read by `readTotals`, in order. Shared by every daily-row query.
+    /// Metric columns read by `readTotals`, in order. Shared by every daily-row query.
     private static let dailyColumns = "cpu_seconds, disk_read_bytes, disk_write_bytes, network_receive_bytes, network_transmit_bytes, sample_count, gaps, counter_resets"
 
     private static let dailyUpsertSQL = """
     INSERT INTO daily_totals (
-        day_start, cpu_seconds, disk_read_bytes, disk_write_bytes,
+        day_key, cpu_seconds, disk_read_bytes, disk_write_bytes,
         network_receive_bytes, network_transmit_bytes, sample_count, gaps, counter_resets
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(day_start) DO UPDATE SET
+    ON CONFLICT(day_key) DO UPDATE SET
         cpu_seconds = CASE WHEN excluded.cpu_seconds IS NULL THEN daily_totals.cpu_seconds
             ELSE COALESCE(daily_totals.cpu_seconds, 0) + excluded.cpu_seconds END,
         disk_read_bytes = CASE WHEN excluded.disk_read_bytes IS NULL THEN daily_totals.disk_read_bytes
@@ -170,11 +209,11 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
 
     private static let applicationUpsertSQL = """
     INSERT INTO application_daily_totals (
-        day_start, application_id, application_name, executable_path, association,
+        day_key, application_id, application_name, executable_path, association,
         cpu_seconds, disk_read_bytes, disk_write_bytes, network_receive_bytes,
         network_transmit_bytes, sample_count, gaps, counter_resets
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(day_start, application_id) DO UPDATE SET
+    ON CONFLICT(day_key, application_id) DO UPDATE SET
         application_name = excluded.application_name,
         executable_path = excluded.executable_path,
         association = excluded.association,
@@ -278,7 +317,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     }
 
     private struct ApplicationDayKey: Hashable {
-        let dayStart: Int64
+        let dayKey: Int64
         let applicationID: String
     }
 
@@ -360,11 +399,11 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     private var priorApplicationSamples: [String: Date] = [:]
     private var collectionStateLoaded = false
     private var observedDataVersion: Int32?
+    private var observedResetGeneration: Int64?
     private var resetBoundary: Date?
     /// Local day of the last retention pass scheduled by this process. Retention is scheduled at most
     /// once per local day; the first record after launch always schedules it.
     private var lastRetentionDay: Date?
-    private var networkWindowsLoaded = false
     private var networkWindows: [NetworkMeasurementStream: NetworkStreamWindow] = [:]
 
     // Buffered totals that have not been committed yet.
@@ -373,6 +412,8 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     private var pendingNetworkInserts: [NetworkMeasurementRecord] = []
     private var pendingNetworkDeletes: Set<NetworkMeasurementRecord> = []
     private var pendingRetentionCutoff: Date?
+    private var pendingRetentionDayKey: Int64?
+    private var pendingResetGeneration: Int64?
     private var hasUnflushedChanges = false
     /// Sample time at which the buffer is committed, if it is not committed sooner.
     private var flushDeadline: Date?
@@ -382,6 +423,11 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         dayCalendar = HistoryDayCalendar(timeZone: timeZone)
     }
 
+    init(databaseURL: URL? = nil, timeZoneProvider: @escaping @Sendable () -> TimeZone) {
+        self.databaseURL = databaseURL ?? Self.defaultDatabaseURL()
+        dayCalendar = HistoryDayCalendar(timeZoneProvider: timeZoneProvider)
+    }
+
     public func record(snapshot: MonitoringSnapshot) async throws {
         let handle = try openDatabase()
         let now = snapshot.timestamp
@@ -389,24 +435,26 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         let today = HistoryDayCalendar.dayStart(containing: now, in: calendar)
         let cutoff = HistoryDayCalendar.dayStart(today, addingDays: -(Self.retentionDays - 1), in: calendar)
         let dataVersion = try readDataVersion(on: handle)
+        let resetGeneration = try readResetGeneration(on: handle.pointer)
+        let resetChanged = observeResetGeneration(resetGeneration)
         // Another connection's commit replaces this baseline only when nothing here is waiting to commit.
         // Buffered contributions were measured against this process's baseline, so adopting the stored
         // one would count the same interval twice.
-        if !collectionStateLoaded || (observedDataVersion != dataVersion && !hasUnflushedChanges) {
+        if !collectionStateLoaded || resetChanged || (observedDataVersion != dataVersion && !hasUnflushedChanges) {
             priorSample = try readPriorSample(on: handle.pointer)
             priorApplicationSamples = try readApplicationSamples(on: handle.pointer)
             resetBoundary = try readResetBoundary(on: handle.pointer)
-            if !networkWindowsLoaded {
-                networkWindows = try readNetworkWindows(on: handle.pointer)
-                networkWindowsLoaded = true
-            }
+            networkWindows = try readNetworkWindows(on: handle.pointer)
             collectionStateLoaded = true
             observedDataVersion = dataVersion
         }
+        if pendingResetGeneration == nil { pendingResetGeneration = resetGeneration }
         if lastRetentionDay != today {
             lastRetentionDay = today
             pendingRetentionCutoff = cutoff
-            discardBufferedRows(before: cutoff)
+            let cutoffDayKey = HistoryDayCalendar.dayKey(containing: cutoff, in: calendar)
+            pendingRetentionDayKey = cutoffDayKey
+            discardBufferedRows(before: cutoffDayKey, cutoffDate: cutoff)
         }
 
         let prior = priorSample
@@ -458,7 +506,8 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
             networkReceive: nil, networkTransmit: networkTransmit.bytes,
             gaps: 0, counterResets: 0, sampleCount: 0, calendar: calendar)
         for daily in systemTotals where daily.dayStart >= cutoff {
-            pendingDaily[Self.epochKey(daily.dayStart), default: HistoryTotals()].add(daily.totals)
+            let key = HistoryDayCalendar.dayKey(containing: daily.dayStart, in: calendar)
+            pendingDaily[key, default: HistoryTotals()].add(daily.totals)
         }
 
         let currentApplicationSamples = recordApplicationTotals(
@@ -485,20 +534,33 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     public func summaries(lastDays: Int, through date: Date) async throws -> [DailyHistorySummary] {
         guard lastDays > 0 else { throw MonitoringHistoryError.invalidRequest("lastDays must be positive") }
         let handle = try openDatabase()
+        let db = handle.pointer
         let calendar = dayCalendar.current()
         let lastDay = HistoryDayCalendar.dayStart(containing: date, in: calendar)
         let firstDay = HistoryDayCalendar.dayStart(lastDay, addingDays: -(min(lastDays, 3650) - 1), in: calendar)
-        let firstKey = Self.epochKey(firstDay)
-        let lastKey = Self.epochKey(lastDay)
-
-        var merged = try readDailyTotals(from: firstKey, through: lastKey, on: handle.pointer)
+        let firstKey = HistoryDayCalendar.dayKey(containing: firstDay, in: calendar)
+        let lastKey = HistoryDayCalendar.dayKey(containing: lastDay, in: calendar)
+        try execute("BEGIN", on: db)
+        var stored: [Int64: HistoryTotals]
+        do {
+            _ = observeResetGeneration(try readResetGeneration(on: db))
+            stored = try readDailyTotals(from: firstKey, through: lastKey, on: db)
+            try execute("COMMIT", on: db)
+        } catch {
+            try? execute("ROLLBACK", on: db)
+            throw error
+        }
+        var merged: [Int64: HistoryTotals] = [:]
+        for (key, totals) in stored {
+            merged[key, default: HistoryTotals()].add(totals)
+        }
         for (key, pending) in pendingDaily where key >= firstKey && key <= lastKey {
             merged[key, default: HistoryTotals()].add(pending)
         }
         return merged.sorted { $0.key < $1.key }.map { entry in
             let totals = entry.value
             return DailyHistorySummary(
-                dayStart: Date(timeIntervalSince1970: TimeInterval(entry.key)),
+                dayStart: HistoryDayCalendar.dayStart(forKey: entry.key, in: calendar),
                 cpuSeconds: totals.cpuSeconds,
                 diskReadBytes: totals.diskReadBytes,
                 diskWriteBytes: totals.diskWriteBytes,
@@ -513,28 +575,47 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     public func applicationSummaries(lastDays: Int, through date: Date) async throws -> [ApplicationDailyHistorySummary] {
         guard lastDays > 0 else { throw MonitoringHistoryError.invalidRequest("lastDays must be positive") }
         let handle = try openDatabase()
+        let db = handle.pointer
         let calendar = dayCalendar.current()
         let lastDay = HistoryDayCalendar.dayStart(containing: date, in: calendar)
         let firstDay = HistoryDayCalendar.dayStart(lastDay, addingDays: -(min(lastDays, 3650) - 1), in: calendar)
-        let firstKey = Self.epochKey(firstDay)
-        let lastKey = Self.epochKey(lastDay)
-
-        var merged = try readApplicationTotals(from: firstKey, through: lastKey, on: handle.pointer)
-        for (key, pending) in pendingApplications where key.dayStart >= firstKey && key.dayStart <= lastKey {
+        let firstKey = HistoryDayCalendar.dayKey(containing: firstDay, in: calendar)
+        let lastKey = HistoryDayCalendar.dayKey(containing: lastDay, in: calendar)
+        try execute("BEGIN", on: db)
+        var stored: [ApplicationDayKey: ApplicationTotals]
+        do {
+            _ = observeResetGeneration(try readResetGeneration(on: db))
+            stored = try readApplicationTotals(from: firstKey, through: lastKey, on: db)
+            try execute("COMMIT", on: db)
+        } catch {
+            try? execute("ROLLBACK", on: db)
+            throw error
+        }
+        var merged: [ApplicationDayKey: ApplicationTotals] = [:]
+        for storedKey in stored.keys.sorted(by: {
+            ($0.dayKey, $0.applicationID) < ($1.dayKey, $1.applicationID)
+        }) {
+            guard let value = stored[storedKey] else { continue }
+            var entry = merged[storedKey] ?? ApplicationTotals(identity: value.identity, totals: HistoryTotals())
+            entry.identity = value.identity
+            entry.totals.add(value.totals)
+            merged[storedKey] = entry
+        }
+        for (key, pending) in pendingApplications where key.dayKey >= firstKey && key.dayKey <= lastKey {
             var entry = merged[key] ?? ApplicationTotals(identity: pending.identity, totals: HistoryTotals())
             entry.identity = pending.identity
             entry.totals.add(pending.totals)
             merged[key] = entry
         }
         return merged.sorted { lhs, rhs in
-            if lhs.key.dayStart != rhs.key.dayStart { return lhs.key.dayStart < rhs.key.dayStart }
+            if lhs.key.dayKey != rhs.key.dayKey { return lhs.key.dayKey < rhs.key.dayKey }
             let order = Self.caseInsensitiveOrder(lhs.value.identity.name, rhs.value.identity.name)
             if order != .orderedSame { return order == .orderedAscending }
             return lhs.key.applicationID < rhs.key.applicationID
         }.map { entry in
             let value = entry.value
             return ApplicationDailyHistorySummary(
-                dayStart: Date(timeIntervalSince1970: TimeInterval(entry.key.dayStart)),
+                dayStart: HistoryDayCalendar.dayStart(forKey: entry.key.dayKey, in: calendar),
                 application: value.identity,
                 cpuSeconds: value.totals.cpuSeconds,
                 diskReadBytes: value.totals.diskReadBytes,
@@ -560,15 +641,16 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
             try execute("DELETE FROM network_measurement_state", on: db)
             let resetAt = Date()
             try saveResetBoundary(resetAt, on: db)
+            let resetGeneration = try readResetGeneration(on: db)
             try execute("COMMIT", on: db)
             discardBuffer()
             priorSample = nil
             priorApplicationSamples.removeAll()
             networkWindows.removeAll()
-            networkWindowsLoaded = true
             resetBoundary = resetAt
             collectionStateLoaded = true
             observedDataVersion = dataVersion
+            observedResetGeneration = resetGeneration
         } catch {
             try? execute("ROLLBACK", on: db)
             throw error
@@ -630,9 +712,9 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
                 try createCurrentSchema(on: db)
             } else {
                 try upgradeLegacySchema(version: currentVersion, on: db)
-                // Versions before 6 keyed every day at UTC midnight. Move those rows onto local days.
-                try rekeyLegacyDayRows(on: handle, calendar: calendar)
+                try migrateLegacyDayRows(on: handle, version: currentVersion, calendar: calendar)
             }
+            try ensureResetGenerationColumn(on: db)
             try execute("PRAGMA user_version = \(Self.schemaVersion)", on: db)
             try execute("COMMIT", on: db)
         } catch {
@@ -648,6 +730,17 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         try execute(Self.applicationSampleStateCreateSQL, on: db)
         try createNetworkMeasurementState(on: db)
         try execute(Self.historyResetStateCreateSQL, on: db)
+    }
+
+    private func ensureResetGenerationColumn(on db: OpaquePointer) throws {
+        guard try tableExists("history_reset_state", on: db) else {
+            try execute(Self.historyResetStateCreateSQL, on: db)
+            return
+        }
+        let stateColumns = try columns(of: "history_reset_state", on: db)
+        guard !stateColumns.contains("reset_generation") else { return }
+        try execute("ALTER TABLE history_reset_state ADD COLUMN reset_generation INTEGER NOT NULL DEFAULT 0",
+                    on: db)
     }
 
     private func upgradeLegacySchema(version: Int32, on db: OpaquePointer) throws {
@@ -684,7 +777,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
                 ("gaps", "INTEGER NOT NULL DEFAULT 0"),
                 ("counter_resets", "INTEGER NOT NULL DEFAULT 0")
             ],
-            createSQL: Self.applicationDailyTotalsCreateSQL,
+            createSQL: Self.legacyApplicationDailyTotalsCreateSQL,
             version: version, on: db)
         try upgradeTable(
             "monitoring_state",
@@ -702,39 +795,62 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         try execute(Self.historyResetStateCreateSQL, on: db)
     }
 
-    /// Re-keys UTC-midnight day rows (schema 5 and older) onto the local day that contains each row's
-    /// old day start plus 12 hours. Rows that land on the same local day are merged with the upsert rules.
-    private func rekeyLegacyDayRows(on handle: DatabaseHandle, calendar: Calendar) throws {
+    /// Migrates old timestamp keys to stable Gregorian date keys. Schemas before 6 used UTC dates, so
+    /// those are rekeyed by the local day containing UTC midnight plus 12 hours. Schemas 6 and 7 stored
+    /// local-midnight timestamps without their source zone; use the nearest current-zone midnight as a
+    /// one-time heuristic. New rows never need this inference because their date label is stored directly.
+    private func migrateLegacyDayRows(on handle: DatabaseHandle, version: Int32,
+                                      calendar: Calendar) throws {
         let db = handle.pointer
         var dailyRows: [Int64: HistoryTotals] = [:]
         for row in try readAllLegacyDailyRows(on: db) {
-            let key = Self.localDayKey(forLegacyDay: row.dayStart, calendar: calendar)
+            let key = Self.migratedDayKey(for: row.dayStart, version: version, calendar: calendar)
             dailyRows[key, default: HistoryTotals()].add(row.totals)
-        }
-        try execute("DELETE FROM daily_totals", on: db)
-        for (dayStart, totals) in dailyRows.sorted(by: { $0.key < $1.key }) {
-            try upsertDaily(dayStart, totals, on: handle)
         }
 
         var applicationRows: [ApplicationDayKey: ApplicationTotals] = [:]
         // Rows arrive oldest first, so the newest identity wins, as it does for live upserts.
         for row in try readAllLegacyApplicationRows(on: db) {
-            let key = ApplicationDayKey(dayStart: Self.localDayKey(forLegacyDay: row.dayStart, calendar: calendar),
+            let key = ApplicationDayKey(dayKey: Self.migratedDayKey(for: row.dayStart,
+                                                                      version: version, calendar: calendar),
                                         applicationID: row.identity.id)
             var entry = applicationRows[key] ?? ApplicationTotals(identity: row.identity, totals: HistoryTotals())
             entry.identity = row.identity
             entry.totals.add(row.totals)
             applicationRows[key] = entry
         }
-        try execute("DELETE FROM application_daily_totals", on: db)
-        for (key, value) in applicationRows.sorted(by: { ($0.key.dayStart, $0.key.applicationID) < ($1.key.dayStart, $1.key.applicationID) }) {
+
+        try execute("DROP TABLE application_daily_totals", on: db)
+        try execute("DROP TABLE daily_totals", on: db)
+        try execute(Self.dailyTotalsCreateSQL, on: db)
+        try execute(Self.applicationDailyTotalsCreateSQL, on: db)
+        for (dayKey, totals) in dailyRows.sorted(by: { $0.key < $1.key }) {
+            try upsertDaily(dayKey, totals, on: handle)
+        }
+        for (key, value) in applicationRows.sorted(by: {
+            ($0.key.dayKey, $0.key.applicationID) < ($1.key.dayKey, $1.key.applicationID)
+        }) {
             try upsertApplication(key, value, on: handle)
         }
     }
 
-    private static func localDayKey(forLegacyDay legacyDay: Int64, calendar: Calendar) -> Int64 {
-        let instant = Date(timeIntervalSince1970: TimeInterval(legacyDay) + 43_200)
-        return epochKey(HistoryDayCalendar.dayStart(containing: instant, in: calendar))
+    private static func migratedDayKey(for legacyDay: Int64, version: Int32, calendar: Calendar) -> Int64 {
+        let storedDay = Date(timeIntervalSince1970: TimeInterval(legacyDay))
+        let localDay: Date
+        if version < 6 {
+            let utcDayCenter = storedDay.addingTimeInterval(43_200)
+            localDay = HistoryDayCalendar.dayStart(containing: utcDayCenter, in: calendar)
+        } else {
+            localDay = nearestLegacyLocalDayStart(to: storedDay, in: calendar)
+        }
+        return HistoryDayCalendar.dayKey(containing: localDay, in: calendar)
+    }
+
+    private static func nearestLegacyLocalDayStart(to storedDay: Date, in calendar: Calendar) -> Date {
+        let dayStart = HistoryDayCalendar.dayStart(containing: storedDay, in: calendar)
+        let nextDay = HistoryDayCalendar.dayStart(dayStart, addingDays: 1, in: calendar)
+        return storedDay.timeIntervalSince(dayStart) <= nextDay.timeIntervalSince(storedDay)
+            ? dayStart : nextDay
     }
 
     private func readAllLegacyDailyRows(on db: OpaquePointer) throws -> [(dayStart: Int64, totals: HistoryTotals)] {
@@ -754,6 +870,8 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
 
     private func readAllLegacyApplicationRows(on db: OpaquePointer) throws
         -> [(dayStart: Int64, identity: ApplicationHistoryIdentity, totals: HistoryTotals)] {
+        let legacyColumns = try columns(of: "application_daily_totals", on: db)
+        guard legacyColumns.contains("day_start") else { return [] }
         var statement: OpaquePointer?
         try prepare("""
         SELECT day_start, application_id, application_name, executable_path, association, \(Self.dailyColumns)
@@ -911,11 +1029,23 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         return Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
     }
 
+    private func readResetGeneration(on db: OpaquePointer) throws -> Int64 {
+        var statement: OpaquePointer?
+        try prepare("SELECT reset_generation FROM history_reset_state WHERE state_id = 1",
+                    statement: &statement, on: db)
+        defer { sqlite3_finalize(statement) }
+        let code = sqlite3_step(statement)
+        if code == SQLITE_DONE { return 0 }
+        guard code == SQLITE_ROW else { throw sqliteError(db, code: code) }
+        return sqlite3_column_int64(statement, 0)
+    }
+
     private func saveResetBoundary(_ timestamp: Date, on db: OpaquePointer) throws {
         var statement: OpaquePointer?
         try prepare("""
-        INSERT INTO history_reset_state(state_id, reset_timestamp) VALUES(1, ?)
-        ON CONFLICT(state_id) DO UPDATE SET reset_timestamp = excluded.reset_timestamp
+        INSERT INTO history_reset_state(state_id, reset_timestamp, reset_generation) VALUES(1, ?, 1)
+        ON CONFLICT(state_id) DO UPDATE SET reset_timestamp = excluded.reset_timestamp,
+            reset_generation = history_reset_state.reset_generation + 1
         """, statement: &statement, on: db)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_double(statement, 1, timestamp.timeIntervalSince1970)
@@ -926,7 +1056,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     private func readDailyTotals(from firstKey: Int64, through lastKey: Int64,
                                  on db: OpaquePointer) throws -> [Int64: HistoryTotals] {
         var statement: OpaquePointer?
-        try prepare("SELECT day_start, \(Self.dailyColumns) FROM daily_totals WHERE day_start >= ? AND day_start <= ?",
+        try prepare("SELECT day_key, \(Self.dailyColumns) FROM daily_totals WHERE day_key >= ? AND day_key <= ?",
                     statement: &statement, on: db)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, firstKey)
@@ -944,8 +1074,8 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
                                        on db: OpaquePointer) throws -> [ApplicationDayKey: ApplicationTotals] {
         var statement: OpaquePointer?
         try prepare("""
-        SELECT day_start, application_id, application_name, executable_path, association, \(Self.dailyColumns)
-        FROM application_daily_totals WHERE day_start >= ? AND day_start <= ?
+        SELECT day_key, application_id, application_name, executable_path, association, \(Self.dailyColumns)
+        FROM application_daily_totals WHERE day_key >= ? AND day_key <= ?
         """, statement: &statement, on: db)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, firstKey)
@@ -956,7 +1086,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
             if code == SQLITE_DONE { return totals }
             guard code == SQLITE_ROW else { throw sqliteError(db, code: code) }
             let identity = readApplicationIdentity(statement)
-            let key = ApplicationDayKey(dayStart: sqlite3_column_int64(statement, 0), applicationID: identity.id)
+            let key = ApplicationDayKey(dayKey: sqlite3_column_int64(statement, 0), applicationID: identity.id)
             totals[key] = ApplicationTotals(identity: identity, totals: readTotals(statement, startingAt: 5))
         }
     }
@@ -974,7 +1104,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
             counterResets: Int(sqlite3_column_int64(statement, index + 7)))
     }
 
-    /// Reads identity columns 1 through 4 of a row selected as `day_start, application_id,
+    /// Reads identity columns 1 through 4 of a row selected as `day_key, application_id,
     /// application_name, executable_path, association, ...`.
     private func readApplicationIdentity(_ statement: OpaquePointer?) -> ApplicationHistoryIdentity {
         let associationText = stringColumn(statement, index: 4) ?? ProcessGroupAssociation.standalone.rawValue
@@ -990,13 +1120,25 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         let db = handle.pointer
         try execute("BEGIN IMMEDIATE", on: db)
         do {
+            let resetGeneration = try readResetGeneration(on: db)
+            guard let pendingResetGeneration, pendingResetGeneration == resetGeneration else {
+                try execute("ROLLBACK", on: db)
+                invalidateStateAfterReset()
+                observedResetGeneration = resetGeneration
+                return
+            }
             if let cutoff = pendingRetentionCutoff {
-                try deleteExpiredRows(before: cutoff, on: db)
+                guard let cutoffDayKey = pendingRetentionDayKey else {
+                    throw MonitoringHistoryError.invalidRequest("History retention key is missing")
+                }
+                try deleteExpiredRows(before: cutoff, dayKey: cutoffDayKey, on: db)
             }
             for (dayStart, totals) in pendingDaily.sorted(by: { $0.key < $1.key }) {
                 try upsertDaily(dayStart, totals, on: handle)
             }
-            for (key, value) in pendingApplications.sorted(by: { ($0.key.dayStart, $0.key.applicationID) < ($1.key.dayStart, $1.key.applicationID) }) {
+            for (key, value) in pendingApplications.sorted(by: {
+                ($0.key.dayKey, $0.key.applicationID) < ($1.key.dayKey, $1.key.applicationID)
+            }) {
                 try upsertApplication(key, value, on: handle)
             }
             // Deletions come first so a trimmed identity that was re-measured is inserted again.
@@ -1015,22 +1157,41 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         discardBuffer()
     }
 
+    @discardableResult
+    private func observeResetGeneration(_ resetGeneration: Int64) -> Bool {
+        let changed = observedResetGeneration.map { $0 != resetGeneration } ?? false
+        if changed { invalidateStateAfterReset() }
+        observedResetGeneration = resetGeneration
+        return changed
+    }
+
+    private func invalidateStateAfterReset() {
+        discardBuffer()
+        collectionStateLoaded = false
+        priorSample = nil
+        priorApplicationSamples.removeAll()
+        resetBoundary = nil
+        networkWindows.removeAll()
+        observedDataVersion = nil
+    }
+
     private func discardBuffer() {
         pendingDaily.removeAll()
         pendingApplications.removeAll()
         pendingNetworkInserts.removeAll()
         pendingNetworkDeletes.removeAll()
         pendingRetentionCutoff = nil
+        pendingRetentionDayKey = nil
+        pendingResetGeneration = nil
         hasUnflushedChanges = false
         flushDeadline = nil
     }
 
     /// Drops buffered rows and remembered identities that retention would delete anyway.
-    private func discardBufferedRows(before cutoff: Date) {
-        let cutoffKey = Self.epochKey(cutoff)
-        pendingDaily = pendingDaily.filter { $0.key >= cutoffKey }
-        pendingApplications = pendingApplications.filter { $0.key.dayStart >= cutoffKey }
-        let seconds = cutoff.timeIntervalSince1970
+    private func discardBufferedRows(before cutoffDayKey: Int64, cutoffDate: Date) {
+        pendingDaily = pendingDaily.filter { $0.key >= cutoffDayKey }
+        pendingApplications = pendingApplications.filter { $0.key.dayKey >= cutoffDayKey }
+        let seconds = cutoffDate.timeIntervalSince1970
         for stream in Array(networkWindows.keys) {
             networkWindows[stream]?.prune(endingBefore: seconds)
         }
@@ -1071,9 +1232,9 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         return statement
     }
 
-    private func upsertDaily(_ dayStart: Int64, _ totals: HistoryTotals, on handle: DatabaseHandle) throws {
+    private func upsertDaily(_ dayKey: Int64, _ totals: HistoryTotals, on handle: DatabaseHandle) throws {
         let statement = try cachedStatement(Self.dailyUpsertSQL, on: handle)
-        sqlite3_bind_int64(statement, 1, dayStart)
+        sqlite3_bind_int64(statement, 1, dayKey)
         bind(totals.cpuSeconds, to: statement, index: 2)
         bind(totals.diskReadBytes, to: statement, index: 3)
         bind(totals.diskWriteBytes, to: statement, index: 4)
@@ -1089,7 +1250,7 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     private func upsertApplication(_ key: ApplicationDayKey, _ value: ApplicationTotals,
                                    on handle: DatabaseHandle) throws {
         let statement = try cachedStatement(Self.applicationUpsertSQL, on: handle)
-        sqlite3_bind_int64(statement, 1, key.dayStart)
+        sqlite3_bind_int64(statement, 1, key.dayKey)
         bind(value.identity.id, to: statement, index: 2)
         bind(value.identity.name, to: statement, index: 3)
         bind(value.identity.executablePath, to: statement, index: 4)
@@ -1167,14 +1328,14 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
         return true
     }
 
-    private func deleteExpiredRows(before cutoff: Date, on db: OpaquePointer) throws {
-        let cutoffDay = Self.epochKey(cutoff)
-        for sql in ["DELETE FROM daily_totals WHERE day_start < ?",
-                    "DELETE FROM application_daily_totals WHERE day_start < ?"] {
+    private func deleteExpiredRows(before cutoff: Date, dayKey cutoffKey: Int64,
+                                   on db: OpaquePointer) throws {
+        for sql in ["DELETE FROM daily_totals WHERE day_key < ?",
+                    "DELETE FROM application_daily_totals WHERE day_key < ?"] {
             var statement: OpaquePointer?
             try prepare(sql, statement: &statement, on: db)
             defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int64(statement, 1, cutoffDay)
+            sqlite3_bind_int64(statement, 1, cutoffKey)
             let code = sqlite3_step(statement)
             guard code == SQLITE_DONE else { throw sqliteError(db, code: code) }
         }
@@ -1194,10 +1355,6 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
     private static func isValid(_ interval: DateInterval) -> Bool {
         let duration = interval.duration
         return duration.isFinite && duration > 0 && duration <= 30
-    }
-
-    private static func epochKey(_ date: Date) -> Int64 {
-        Int64(date.timeIntervalSince1970.rounded())
     }
 
     /// Case-insensitive ordering that folds ASCII only, matching SQLite's NOCASE collation.
@@ -1372,7 +1529,9 @@ public actor SQLiteMonitoringHistoryStore: MonitoringHistoryManaging {
                 networkReceive: nil, networkTransmit: networkTransmit.bytes,
                 gaps: 0, counterResets: 0, sampleCount: 0, calendar: calendar)
             for daily in totals where daily.dayStart >= cutoff {
-                let dayKey = ApplicationDayKey(dayStart: Self.epochKey(daily.dayStart), applicationID: identity.id)
+                let dayKey = ApplicationDayKey(
+                    dayKey: HistoryDayCalendar.dayKey(containing: daily.dayStart, in: calendar),
+                    applicationID: identity.id)
                 var entry = pendingApplications[dayKey] ?? ApplicationTotals(identity: identity, totals: HistoryTotals())
                 entry.identity = identity
                 entry.totals.add(daily.totals)

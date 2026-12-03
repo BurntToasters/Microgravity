@@ -38,6 +38,8 @@ struct ProcessIdentityLookup: Sendable {
 actor NativeAdvancedMetricsCollector: AdvancedMetricsCollecting {
     /// Maximum age of a reading, measured from its capture time to read time.
     static let maximumSampleAge: TimeInterval = 30
+    /// A process-network sample is usable only while its full measurement interval remains recent.
+    static let maximumNetworkSampleAge: TimeInterval = 5
     /// Helper spacing after a failed helper call (other than "unavailable") and while powermetrics is sampled.
     static let refreshInterval: TimeInterval = 5
     /// Minimum spacing between network refreshes, and between helper refreshes while the helper is healthy.
@@ -272,35 +274,60 @@ actor NativeAdvancedMetricsCollector: AdvancedMetricsCollecting {
     private func freshReadings(in snapshot: AdvancedMetricsSnapshot, at currentTime: Date) -> AdvancedMetricsSnapshot {
         func isRecent(_ timestamp: Date, maximumAge: TimeInterval) -> Bool {
             let age = currentTime.timeIntervalSince(timestamp)
-            return age <= maximumAge && age >= -Self.maximumClockSkew
+            return age.isFinite && age <= maximumAge && age >= -Self.maximumClockSkew
         }
-        func isFresh(_ reading: MetricReading) -> Bool {
-            isRecent(reading.timestamp, maximumAge: Self.maximumSampleAge)
+        func isFresh(_ reading: MetricReading, kind: MetricKind? = nil) -> Bool {
+            if let kind, Self.networkKinds.contains(kind) {
+                guard isRecent(reading.timestamp, maximumAge: Self.maximumNetworkSampleAge) else { return false }
+                if let interval = reading.measurementInterval {
+                    return Self.isRecentNetworkInterval(interval, at: currentTime)
+                }
+                return true
+            }
+            return isRecent(reading.timestamp, maximumAge: Self.maximumSampleAge)
         }
         var system = snapshot.system
         var perProcess = snapshot.perProcess
         var capabilities = snapshot.capabilities
         var staleKinds = Set<MetricKind>()
+        var staleNetworkInterval = snapshot.idleZeroInterval.map {
+            !Self.isRecentNetworkInterval($0, at: currentTime)
+        } ?? false
         for (kind, reading) in snapshot.system where !isFresh(reading) {
             system[kind] = nil
             staleKinds.insert(kind)
         }
         for (identity, readings) in snapshot.perProcess {
-            for (kind, reading) in readings where !isFresh(reading) {
+            for (kind, reading) in readings where !isFresh(reading, kind: kind) {
                 perProcess[identity]?[kind] = nil
                 staleKinds.insert(kind)
+                if Self.networkKinds.contains(kind), reading.measurementInterval != nil {
+                    staleNetworkInterval = true
+                }
             }
         }
         perProcess = perProcess.filter { !$0.value.isEmpty }
         for kind in staleKinds {
             capabilities[kind] = MetricAvailability(available: false, reason: .collectionFailed, detail: "Advanced sample is stale")
         }
+        if staleNetworkInterval {
+            for kind in Self.networkKinds {
+                perProcess = perProcess.mapValues { values in
+                    var filtered = values
+                    filtered[kind] = nil
+                    return filtered
+                }.filter { !$0.value.isEmpty }
+                capabilities[kind] = MetricAvailability(available: false, reason: .collectionFailed,
+                                                          detail: "Network measurement interval is stale or clock-skewed")
+            }
+        }
         // Helper counters are rated by their capture time, so an old capture would give a stale rate.
         let processMetrics = snapshot.perProcessSystemMetrics.filter { _, metrics in
             guard let capturedAt = metrics.capturedAt else { return true }
             return isRecent(capturedAt, maximumAge: Self.maximumProcessCounterAge)
         }
-        let idleInterval = capabilities[.processNetwork]?.available == true ? snapshot.idleZeroInterval : nil
+        let idleInterval = !staleNetworkInterval && capabilities[.processNetwork]?.available == true
+            ? snapshot.idleZeroInterval : nil
         return AdvancedMetricsSnapshot(system: system, perProcess: perProcess, capabilities: capabilities,
                                        idleZeroInterval: idleInterval,
                                        perProcessSystemMetrics: processMetrics)
@@ -316,18 +343,37 @@ actor NativeAdvancedMetricsCollector: AdvancedMetricsCollecting {
         if stream.latestSequence > 0 { lastLocalNettopSequence = stream.latestSequence }
         switch stream.health {
         case .healthy:
-            if let interval = stream.interval, interval.duration > 0 {
+            if let interval = stream.interval, interval.duration > 0, interval.duration.isFinite {
                 if before.isEmpty && after.isEmpty {
                     for kind in Self.networkKinds {
                         capabilities[kind] = MetricAvailability(available: false, reason: .notCollected,
                                                                 detail: identityFailure ?? "No process identities could be verified")
                     }
-                } else {
-                    idleZeroInterval = interval
-                    perProcess = Self.rates(from: Array(stream.totalsByPID.values), interval: interval,
-                                            before: before, after: after)
+                } else if let identityFailure {
                     for kind in Self.networkKinds {
-                        capabilities[kind] = MetricAvailability(available: true)
+                        capabilities[kind] = MetricAvailability(available: false, reason: .collectionFailed,
+                                                                detail: identityFailure)
+                    }
+                } else if !stream.ambiguousPIDs.isEmpty {
+                    for kind in Self.networkKinds {
+                        capabilities[kind] = MetricAvailability(
+                            available: false, reason: .collectionFailed,
+                            detail: "The network stream contained ambiguous process rows.")
+                    }
+                } else {
+                    if let rates = Self.rates(from: Array(stream.totalsByPID.values), interval: interval,
+                                              before: before, after: after) {
+                        idleZeroInterval = interval
+                        perProcess = rates
+                        for kind in Self.networkKinds {
+                            capabilities[kind] = MetricAvailability(available: true)
+                        }
+                    } else {
+                        for kind in Self.networkKinds {
+                            capabilities[kind] = MetricAvailability(
+                                available: false, reason: .collectionFailed,
+                                detail: "Process network traffic could not be assigned to a verified lifetime.")
+                        }
                     }
                 }
             } else {
@@ -427,12 +473,13 @@ actor NativeAdvancedMetricsCollector: AdvancedMetricsCollecting {
     private static func rates(from entries: [NettopDeltaEntry],
                               interval: DateInterval,
                               before: [Int32: ProcessIdentity],
-                              after: [Int32: ProcessIdentity]) -> [ProcessIdentity: [MetricKind: MetricReading]] {
+                              after: [Int32: ProcessIdentity]) -> [ProcessIdentity: [MetricKind: MetricReading]]? {
         let elapsed = max(0.05, interval.duration)
         var result: [ProcessIdentity: [MetricKind: MetricReading]] = [:]
         result.reserveCapacity(entries.count)
         for entry in entries {
-            guard let identity = before[entry.pid], after[entry.pid] == identity else { continue }
+            guard let identity = before[entry.pid], after[entry.pid] == identity,
+                  Self.processStartDate(identity) <= interval.start else { return nil }
             let rxRate = Double(entry.bytesIn) / elapsed
             let txRate = Double(entry.bytesOut) / elapsed
             let receive = MetricReading(value: rxRate, unit: .bytesPerSecond, timestamp: interval.end,
@@ -448,6 +495,22 @@ actor NativeAdvancedMetricsCollector: AdvancedMetricsCollecting {
             ]
         }
         return result
+    }
+
+    private static func processStartDate(_ identity: ProcessIdentity) -> Date {
+        Date(timeIntervalSince1970: Double(identity.startTime.secondsSinceEpoch)
+             + Double(identity.startTime.microseconds) / 1_000_000)
+    }
+
+    private static func isRecentNetworkInterval(_ interval: DateInterval, at currentTime: Date) -> Bool {
+        interval.duration > 0 && interval.duration.isFinite
+            && isRecentNetworkEndpoint(interval.start, at: currentTime)
+            && isRecentNetworkEndpoint(interval.end, at: currentTime)
+    }
+
+    private static func isRecentNetworkEndpoint(_ date: Date, at currentTime: Date) -> Bool {
+        let age = currentTime.timeIntervalSince(date)
+        return age.isFinite && age <= maximumNetworkSampleAge && age >= -maximumClockSkew
     }
 
     private static func isTransientRateError(_ code: String?) -> Bool {

@@ -93,7 +93,7 @@ final class SettingsViewController: NSViewController {
         view = DynamicWindowBackgroundView()
 
         let header = UIComponents.header(title: String(localized: "Settings"), subtitle: String(localized: "Appearance, colors, sampling, history, and optional integrations."))
-        let sections = [makeAppearanceSection(), makeColorsSection(), makeSamplingSection(), makeIntegrationSection(), makeResetSection()]
+        let sections = [makeAppearanceSection(), makeSamplingSection(), makeColorsSection(), makeIntegrationSection(), makeResetSection()]
         alignFormGrids()
         versionLabel.alignment = .center
         versionLabel.maximumNumberOfLines = 1

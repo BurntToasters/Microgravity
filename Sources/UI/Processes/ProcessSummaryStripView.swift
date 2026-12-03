@@ -47,7 +47,7 @@ final class ProcessSummaryStripView: NSView {
         applyColors()
         guard let system = snapshot?.system else {
             for metric in orderedMetrics {
-                tiles[metric]?.valueLabel.stringValue = "—"
+                set(metric: metric, value: "—")
             }
             return
         }
@@ -96,6 +96,7 @@ final class ProcessSummaryStripView: NSView {
         guard let tile = tiles[metric] else { return }
         tile.valueLabel.stringValue = value
         tile.button.setAccessibilityLabel("\(metric.title): \(value)")
+        tile.button.setAccessibilityHelp(String(localized: "Show \(metric.title) in Performance. Press Command-Option-\(tile.button.keyEquivalent) to open this metric."))
     }
 
     private func configureView() {
@@ -120,6 +121,7 @@ final class ProcessSummaryStripView: NSView {
             let tile = makeTile(metric: metric, tag: index)
             tiles[metric] = tile
             stackView.addArrangedSubview(tile.button)
+            tile.button.heightAnchor.constraint(equalTo: stackView.heightAnchor).isActive = true
         }
         applyColors()
     }
@@ -134,7 +136,10 @@ final class ProcessSummaryStripView: NSView {
         button.layer?.borderWidth = 1
         button.setButtonType(.momentaryChange)
         button.setAccessibilityIdentifier("processes.summary.\(metric.rawValue)")
-        button.toolTip = String(localized: "Show \(metric.title) in Performance")
+        button.setAccessibilityLabel("\(metric.title): —")
+        button.keyEquivalent = String(tag + 1)
+        button.keyEquivalentModifierMask = [.command, .option]
+        button.toolTip = String(localized: "Show \(metric.title) in Performance · ⌘⌥\(tag + 1)")
 
         let dot = NSView()
         dot.translatesAutoresizingMaskIntoConstraints = false

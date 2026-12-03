@@ -164,6 +164,12 @@ final class SettingsResetTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: ColorPreferences.defaultsKey))
         XCTAssertEqual(relauncher.requests.count, 1)
         XCTAssertEqual(terminations.count, 0, "The app must not quit when the restart was not set up")
+        XCTAssertFalse(service.isClearPending, "a failed restart must not schedule another clear at quit")
+
+        defaults.set("dark", forKey: "monitoring.appearance")
+        service.clearAtQuitIfPending()
+        XCTAssertEqual(defaults.string(forKey: "monitoring.appearance"), "dark",
+                       "settings changed during the surviving session must persist")
     }
 
     func testInvalidRelaunchSetupFailsBeforeAnythingIsCleared() throws {

@@ -22,6 +22,24 @@ final class MonitoringStoreTests: XCTestCase {
         XCTAssertEqual(store.latestSnapshot?.timestamp, store.graphSamples.last?.timestamp)
     }
 
+    func testGraphRetainsAFullHourAtHalfSecondCadenceAcrossIntervalChanges() async {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = GraphSampleClock(start)
+        let store = DefaultMonitoringStore(collector: StaticCollector(), now: { clock.now() })
+
+        await store.refreshNow()
+        for index in 1...7_200 {
+            if index == 3_600 { store.setInterval(.fiveSeconds) }
+            if index == 3_601 { store.setInterval(.halfSecond) }
+            clock.set(start.addingTimeInterval(Double(index) * 0.5))
+            await store.refreshNow()
+        }
+
+        XCTAssertEqual(store.graphSamples.count, 7_201)
+        XCTAssertEqual(store.graphSamples.first?.timestamp, start)
+        XCTAssertEqual(store.graphSamples.last?.timestamp, start.addingTimeInterval(3_600))
+    }
+
     func testPauseAndIntervalChangesUpdatePollingState() async {
         let store = DefaultMonitoringStore(collector: StaticCollector())
 
@@ -587,6 +605,25 @@ private actor TimingCollector: MonitoringCollecting {
     }
 
     func startCount() -> Int { startInstants.count }
+}
+
+private final class GraphSampleClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Date
+
+    init(_ value: Date) { self.value = value }
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ value: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.value = value
+    }
 }
 
 private func seconds(_ duration: Duration) -> Double {

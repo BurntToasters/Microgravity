@@ -611,6 +611,24 @@ final class PerformanceViewControllerTests: XCTestCase {
         XCTAssertEqual(ungrouped.stats.first?.value, "8")
     }
 
+    func testProcessCountShowsUnavailableOrQualifiesPartialCensus() {
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let unavailable = performanceProcessCount(
+            processes: [], availability: MetricAvailability(available: false, reason: .collectionFailed))
+        XCTAssertEqual(sectionDetail(unavailable).stats.first { $0.label == "Processes" }?.value, "Unavailable")
+
+        let partial = performanceProcessCount(
+            processes: [makeProcessSnapshot(pid: 101, timestamp: timestamp),
+                        makeProcessSnapshot(pid: 102, timestamp: timestamp)],
+            availability: MetricAvailability(available: false, reason: .collectionFailed,
+                                              detail: "Process enumeration was incomplete."))
+        XCTAssertEqual(sectionDetail(partial).stats.first { $0.label == "Processes" }?.value, "2+")
+
+        let verifiedEmpty = performanceProcessCount(
+            processes: [], availability: MetricAvailability(available: true))
+        XCTAssertEqual(sectionDetail(verifiedEmpty).stats.first { $0.label == "Processes" }?.value, "0")
+    }
+
     /// The fixture topology (Performance 4 to 7, Efficiency 0 to 3) in the real Logical Processors mode at 1280 by 820.
     func testFixtureLogicalProcessorModeShowsBothProcessorSectionHeadersAboveTheirTiles() throws {
         let fixture = FixtureMonitoringStore(configuration: FixtureConfiguration(arguments: []))
@@ -996,11 +1014,11 @@ final class PerformanceViewControllerTests: XCTestCase {
 
     func testPerformanceHeaderSubtitleInvitesHoverAndKeepsItsTooltip() {
         let controller = makeController(store: MutablePerformanceMonitoringStore())
-        let subtitle = "Live resource use. Hover a graph to read a sample."
+        let subtitle = "Live resource use. Hover or focus a graph to inspect samples."
         let matches = allViews(in: controller.view).compactMap { $0 as? NSTextField }.filter { $0.stringValue == subtitle }
         XCTAssertEqual(matches.count, 1)
         let header = matches.first?.superview
-        XCTAssertTrue(header?.toolTip?.hasPrefix("Live resource use. Gaps mark paused") == true, header?.toolTip ?? "no tooltip")
+        XCTAssertTrue(header?.toolTip?.contains("Gaps mark paused") == true, header?.toolTip ?? "no tooltip")
     }
 
     private func sectionSnapshot(perCore: [Double?], kinds: [ProcessorCoreKind]?) -> MonitoringSnapshot {
@@ -1029,6 +1047,32 @@ final class PerformanceViewControllerTests: XCTestCase {
         PerformancePresenter.detail(metric: .cpu, snapshot: snapshot,
                                     samples: [MonitoringGraphSample(snapshot: snapshot)],
                                     window: .oneMinute, cpuMode: .logicalProcessors)
+    }
+
+    private func performanceProcessCount(processes: [ProcessSnapshot],
+                                         availability: MetricAvailability) -> MonitoringSnapshot {
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let base = CoreTestFixtures.snapshot(timestamp: timestamp)
+        return MonitoringSnapshot(timestamp: timestamp, system: base.system, processes: processes,
+                                  processGroups: [], startupItems: [], services: [], users: [],
+                                  discoveryCoverage: ["processes": DiscoveryCoverage(
+                                    complete: availability.available,
+                                    reasons: availability.detail.map { [$0] } ?? [])],
+                                  capabilities: [.processes: availability])
+    }
+
+    private func makeProcessSnapshot(pid: Int32, timestamp: Date) -> ProcessSnapshot {
+        let identity = ProcessIdentity(pid: pid,
+                                       startTime: ProcessStartTime(secondsSinceEpoch: 1_800_000_000,
+                                                                   microseconds: 0))
+        let percent = CoreTestFixtures.reading(0, unit: .percent, timestamp: timestamp)
+        let bytes = CoreTestFixtures.reading(0, unit: .bytes, timestamp: timestamp)
+        let rate = CoreTestFixtures.reading(0, unit: .bytesPerSecond, timestamp: timestamp)
+        return ProcessSnapshot(id: identity, parentIdentity: nil, childIdentities: [], name: "Process \(pid)",
+                               executablePath: nil, ownerUID: 501, isCurrentUser: true,
+                               cpuPercent: percent, memoryBytes: bytes,
+                               diskReadBytesPerSecond: rate, diskWriteBytesPerSecond: rate,
+                               diskReadTotalBytes: bytes, diskWriteTotalBytes: bytes)
     }
 
     func testMemoryCompositionUpdatesLegendTextInPlaceWhenOnlyBytesChange() {

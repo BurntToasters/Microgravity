@@ -33,6 +33,7 @@ enum UserAggregation {
 @MainActor
 final class UsersViewController: NSViewController, SnapshotUpdating, PageToolbarProviding, NSSearchFieldDelegate {
     private static let searchIdentifier = NSToolbarItem.Identifier("users.toolbar.search")
+    private static let sessionCoverageNote = String(localized: "Terminal logins are reported; GUI and Fast User Switching sessions may be incomplete.")
 
     private let table: NSTableView
     private let scrollView: NSScrollView
@@ -61,19 +62,19 @@ final class UsersViewController: NSViewController, SnapshotUpdating, PageToolbar
         table.setAccessibilityLabel(String(localized: "Users"))
         scrollView = tableParts.1
         model = AccessibleTableModel(table: table, columns: [
-            TableColumnSpec("user", String(localized: "User"), width: 220),
-            TableColumnSpec("uid", String(localized: "UID"), width: 78, alignment: .right),
-            TableColumnSpec("sessions", String(localized: "Sessions"), width: 230),
-            TableColumnSpec("process-count", String(localized: "Processes"), width: 100, alignment: .right),
-            TableColumnSpec("cpu", String(localized: "CPU"), width: 110, alignment: .right),
-            TableColumnSpec("memory", String(localized: "Memory"), width: 130, alignment: .right)
+            TableColumnSpec("user", String(localized: "User"), width: 150),
+            TableColumnSpec("uid", String(localized: "UID"), width: 64, alignment: .right),
+            TableColumnSpec("sessions", String(localized: "Terminal Sessions"), width: 150),
+            TableColumnSpec("process-count", String(localized: "Processes"), width: 80, alignment: .right),
+            TableColumnSpec("cpu", String(localized: "CPU"), width: 80, alignment: .right),
+            TableColumnSpec("memory", String(localized: "Memory"), width: 95, alignment: .right)
         ], showsIconsInFirstColumn: true)
         userIcon = NSImage(systemSymbolName: "person.crop.circle", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
             ?? NSImage()
         super.init(nibName: nil, bundle: nil)
-        model.configureEmptyState(symbolName: "person.2", title: String(localized: "No user sessions"),
-                                  caption: String(localized: "Discovery has not reported any users yet."))
+        model.configureEmptyState(symbolName: "person.2", title: String(localized: "No reported users"),
+                                  caption: String(localized: "No terminal sessions or process owners were reported."))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -83,8 +84,10 @@ final class UsersViewController: NSViewController, SnapshotUpdating, PageToolbar
 
         let header = UIComponents.header(
             title: String(localized: "Users"),
-            subtitle: String(localized: "Active login sessions and process/resource aggregates by user. Account settings are managed by macOS.")
+            subtitle: String(localized: "Terminal login sessions and process/resource totals by user; GUI sessions may be incomplete.")
         )
+        (header as? NSStackView)?.arrangedSubviews.dropFirst().first?
+            .setAccessibilityIdentifier("users.session-coverage")
         state.setTextAccessibilityIdentifier("users.discovery-state")
         state.setMessage(String(localized: "Waiting for session data"), style: .info)
         let content = NSStackView(views: [header, state, scrollView])
@@ -139,7 +142,7 @@ final class UsersViewController: NSViewController, SnapshotUpdating, PageToolbar
             }
             let cpu = aggregate(owned.map(\.cpuPercent), unit: .percent, capability: processAvailability, timestamp: timestamp)
             let memory = aggregate(owned.map(\.memoryBytes), unit: .bytes, capability: processAvailability, timestamp: timestamp)
-            let sessionNames = user.loginSessions.isEmpty ? String(localized: "No active sessions reported") : user.loginSessions.joined(separator: ", ")
+            let sessionNames = user.loginSessions.isEmpty ? String(localized: "No terminal sessions reported") : user.loginSessions.joined(separator: ", ")
             let duplicateSuffix = (userSlugCounts[slug(user.shortName)] ?? 0) > 1 ? ".uid.\(user.uid)" : ""
             return AccessibleTableRow(
                 id: "users.row.\(slug(user.shortName))\(duplicateSuffix)",
@@ -165,31 +168,33 @@ final class UsersViewController: NSViewController, SnapshotUpdating, PageToolbar
         }
         model.replaceRows(rows, in: table)
         let emptyTitle = query.isEmpty
-            ? String(localized: "No user sessions")
+            ? String(localized: "No reported users")
             : String(localized: "No users match “\(query)”")
         model.configureEmptyState(symbolName: query.isEmpty ? "person.2" : "magnifyingglass",
                                   title: emptyTitle,
                                   caption: emptyCaption(snapshot: snapshot, query: query))
         // Only missing session or process data is a problem worth a warning; a normal listing is information.
         if let capability = snapshot.capabilities[.userSessions], !capability.available {
-            state.setMessage(UIFormat.availability(capability), style: .warning)
+            state.setMessage("\(UIFormat.availability(capability)) · \(Self.sessionCoverageNote)", style: .warning)
         } else if let capability = snapshot.capabilities[.processes], !capability.available {
-            state.setMessage(String(localized: "Process data unavailable · ") + UIFormat.availability(capability), style: .warning)
+            state.setMessage(String(localized: "Process data unavailable · ") + UIFormat.availability(capability)
+                             + " · \(Self.sessionCoverageNote)", style: .warning)
         } else {
             let noun = sorted.count == 1 ? String(localized: "user record") : String(localized: "user records")
             let updatedTime = UIFormat.time(snapshot.timestamp)
-            state.setMessage(String(localized: "\(sorted.count) \(noun) · updated \(updatedTime)"), style: .info)
+            state.setMessage(String(localized: "\(sorted.count) \(noun) · updated \(updatedTime) · \(Self.sessionCoverageNote)"),
+                              style: .info)
         }
     }
 
     private func emptyCaption(snapshot: MonitoringSnapshot, query: String) -> String {
         if let capability = snapshot.capabilities[.userSessions], !capability.available {
-            return UIFormat.availability(capability)
+            return "\(UIFormat.availability(capability)) · \(Self.sessionCoverageNote)"
         }
         if !query.isEmpty {
             return String(localized: "Try a different user name, UID, or session.")
         }
-        return String(localized: "Discovery reported no user records.")
+        return String(localized: "No terminal sessions or process owners were reported. \(Self.sessionCoverageNote)")
     }
 
     /// Sum of one user's readings. A user with no processes shows a measured zero with its unit, not a bare "0".

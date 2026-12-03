@@ -255,6 +255,96 @@ final class IntegrationAdvancedMetricsTests: XCTestCase {
         XCTAssertEqual(snapshot.capabilities[.processNetworkReceive]?.detail, cap)
     }
 
+    func testStaleEmptyNetworkIntervalCannotEstablishIdleZero() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_700)
+        let staleEnd = now.addingTimeInterval(-60)
+        let identity = ProcessIdentity(pid: 42, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 0))
+        let stream = StubNettopStream(snapshot: NettopStreamSnapshot(
+            health: .healthy, capturedAt: staleEnd,
+            interval: DateInterval(start: staleEnd.addingTimeInterval(-1), end: staleEnd),
+            latestSequence: 2, totalsByPID: [:], error: nil))
+        let collector = NativeAdvancedMetricsCollector(
+            client: FixedAdvancedSamplingClient([:]), localNettopStream: stream,
+            now: { now }, processIdentities: { [identity.pid: identity] })
+
+        let snapshot = await collector.collectAdvancedMetrics(at: now)
+
+        XCTAssertNil(snapshot.idleZeroInterval)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.available, false)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.reason, .collectionFailed)
+    }
+
+    func testNetworkTrafficIsUnavailableWhenVerifiedProcessLifetimeStartsInsideInterval() async throws {
+        let end = Date(timeIntervalSince1970: 1_800_000_800)
+        let identity = ProcessIdentity(pid: 42, startTime: .init(secondsSinceEpoch: 1_800_000_799, microseconds: 500_000))
+        let stream = StubNettopStream(snapshot: healthyNettopSnapshot(pid: 42, bytesIn: 1_200, bytesOut: 0, at: end))
+        let collector = NativeAdvancedMetricsCollector(
+            client: FixedAdvancedSamplingClient([:]), localNettopStream: stream,
+            now: { end }, processIdentities: { [identity.pid: identity] })
+
+        let snapshot = await collector.collectAdvancedMetrics(at: end)
+
+        XCTAssertNil(snapshot.perProcess[identity])
+        XCTAssertNil(snapshot.idleZeroInterval)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.available, false)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.reason, .collectionFailed)
+    }
+
+    func testNetworkTrafficIsAttributedWhenVerifiedLifetimeCoversInterval() async throws {
+        let end = Date(timeIntervalSince1970: 1_800_000_900)
+        let identity = ProcessIdentity(pid: 42, startTime: .init(secondsSinceEpoch: 1_800_000_898, microseconds: 0))
+        let stream = StubNettopStream(snapshot: healthyNettopSnapshot(pid: 42, bytesIn: 1_200, bytesOut: 0, at: end))
+        let collector = NativeAdvancedMetricsCollector(
+            client: FixedAdvancedSamplingClient([:]), localNettopStream: stream,
+            now: { end }, processIdentities: { [identity.pid: identity] })
+
+        let snapshot = await collector.collectAdvancedMetrics(at: end)
+
+        XCTAssertEqual(snapshot.perProcess[identity]?[.processNetworkReceive]?.value, 1_200)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.available, true)
+        XCTAssertEqual(snapshot.idleZeroInterval, DateInterval(start: end.addingTimeInterval(-1), end: end))
+    }
+
+    func testAmbiguousNetworkRowsDoNotBecomeIdleZeros() async {
+        let end = Date(timeIntervalSince1970: 1_800_001_000)
+        let identity = ProcessIdentity(pid: 42, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 0))
+        let interval = DateInterval(start: end.addingTimeInterval(-1), end: end)
+        let stream = StubNettopStream(snapshot: NettopStreamSnapshot(
+            health: .healthy, capturedAt: end, interval: interval, latestSequence: 1,
+            totalsByPID: [:], ambiguousPIDs: [42], error: nil))
+        let collector = NativeAdvancedMetricsCollector(
+            client: FixedAdvancedSamplingClient([:]), localNettopStream: stream,
+            now: { end }, processIdentities: { [identity.pid: identity] })
+
+        let snapshot = await collector.collectAdvancedMetrics(at: end)
+
+        XCTAssertNil(snapshot.idleZeroInterval)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.available, false)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.reason, .collectionFailed)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.detail, "The network stream contained ambiguous process rows.")
+    }
+
+    func testPartialIdentityEnumerationCannotEstablishIdleZeros() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_500)
+        let identity = ProcessIdentity(pid: 42, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 0))
+        let stream = StubNettopStream(snapshot: NettopStreamSnapshot(
+            health: .healthy, capturedAt: now,
+            interval: DateInterval(start: now.addingTimeInterval(-1), end: now), latestSequence: 1,
+            totalsByPID: [:], error: nil))
+        let collector = NativeAdvancedMetricsCollector(
+            client: FixedAdvancedSamplingClient([:]), localNettopStream: stream,
+            now: { now }, processIdentityLookup: {
+                ProcessIdentityLookup(identities: [identity.pid: identity], failureDetail: "Process enumeration stopped at its cap")
+            })
+
+        let snapshot = await collector.collectAdvancedMetrics(at: now)
+
+        XCTAssertNil(snapshot.idleZeroInterval)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.available, false)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.reason, .collectionFailed)
+        XCTAssertEqual(snapshot.capabilities[.processNetwork]?.detail, "Process enumeration stopped at its cap")
+    }
+
     func testV2FailureDoesNotEmitFakeIdleZerosWhenIdentityLookupIsEmpty() async throws {
         let start = Date(timeIntervalSince1970: 1_800_001_000)
         let stream = StubNettopStream(snapshot: healthyNettopSnapshot(pid: 42, bytesIn: 500, bytesOut: 100, at: start))

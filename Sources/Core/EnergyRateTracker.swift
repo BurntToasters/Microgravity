@@ -9,14 +9,12 @@ import Foundation
 /// measured refresh period. A component that stays at 0 J for `holdLimit` reports 0 W.
 struct EnergyRateTracker {
     static let holdLimit: TimeInterval = 5
-    private static let gapWindow = 8
 
     private var held: Double?
     private var lastEnergyEnd: Date?
     private var idleSince: Date?
     private var zeroSinceEnergy = false
     private var primed = false
-    private var recentGaps: [TimeInterval] = []
 
     init() {}
 
@@ -28,7 +26,6 @@ struct EnergyRateTracker {
             idleSince = idleStart
             if interval.end.timeIntervalSince(lastEnergyEnd ?? idleStart) > Self.holdLimit {
                 held = 0
-                recentGaps = []
                 primed = false
             }
             return held
@@ -47,21 +44,15 @@ struct EnergyRateTracker {
 
         if !wasZero {
             // The counter refreshed on the previous tick too: the tick length is the refresh period.
-            recentGaps = []
             let duration = interval.duration
-            if duration > 0 {
+            if duration > 0, duration.isFinite {
                 held = joules / duration
             }
         } else {
             // The counter skipped at least one tick: divide by the measured refresh period.
             let gap = interval.end.timeIntervalSince(previousEnd)
-            if gap > 0 {
-                recentGaps.append(gap)
-                if recentGaps.count > Self.gapWindow {
-                    recentGaps.removeFirst(recentGaps.count - Self.gapWindow)
-                }
-                let meanGap = recentGaps.reduce(0, +) / Double(recentGaps.count)
-                held = joules / meanGap
+            if gap > 0, gap.isFinite {
+                held = joules / gap
             }
         }
         return held

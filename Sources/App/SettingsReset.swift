@@ -116,6 +116,7 @@ final class SettingsResetService {
         do {
             try relauncher.relaunch(request)
         } catch {
+            isClearPending = false
             throw SettingsResetError.restartFailed
         }
         terminate()

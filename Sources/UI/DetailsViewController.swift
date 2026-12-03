@@ -12,8 +12,12 @@ enum DetailsPresentation {
 @MainActor
 final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopoverDelegate {
     private static let searchIdentifier = NSToolbarItem.Identifier("details.search")
+    private static let columnVisibilityDefaultsKey = "details.columns.visibility.v1"
+    private static let asynchronousFormattingThreshold = 256
+    private static let formattingBatchSize = 64
 
     private let dependencies: PageDependencies?
+    private let columnPreferencesDefaults: UserDefaults?
     private let table: NSTableView
     private let scrollView: NSScrollView
     private let model: AccessibleTableModel
@@ -26,10 +30,10 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
     private var rowIDByProcessIdentity: [ProcessIdentity: String] = [:]
     private var processByRowID: [String: ProcessSnapshot] = [:]
     private let contextMenu = NSMenu()
-    /// Last applied unavailability per optional column. Re-applied only when it changes, so a hidden column
-    /// the user brought back with the header menu stays visible between snapshots.
-    private var networkColumnUnavailable: Bool?
-    private var gpuColumnUnavailable: Bool?
+    /// Explicit choices override temporary capability-based defaults.
+    private var columnVisibilityOverrides: [String: Bool]
+    private var rowBuildGeneration = 0
+    private var rowFormattingTask: Task<Void, Never>?
     private var processesUnavailableText: String?
     private var inspectorPopover: NSPopover?
     private var inspectorController: ProcessInspectorViewController?
@@ -50,42 +54,56 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
     }()
 
     /// - Parameter autosaveName: Persists column layout under this name. Tests pass nil to keep defaults out of the app domain.
-    init(dependencies: PageDependencies? = nil, autosaveName: String? = "Microgravity.details.columns.v3") {
+    init(dependencies: PageDependencies? = nil, autosaveName: String? = "Microgravity.details.columns.v3",
+         columnPreferencesDefaults: UserDefaults? = nil) {
         self.dependencies = dependencies
+        let fixtureSuite = dependencies?.fixtureMode == true
+            ? ProcessInfo.processInfo.environment["MICROGRAVITY_UI_TEST_DEFAULTS_SUITE"]
+            : nil
+        let preferenceStore = columnPreferencesDefaults
+            ?? fixtureSuite.flatMap(UserDefaults.init(suiteName:))
+            ?? (autosaveName == nil ? nil : UserDefaults.standard)
+        self.columnPreferencesDefaults = preferenceStore
+        columnVisibilityOverrides = preferenceStore?.dictionary(forKey: Self.columnVisibilityDefaultsKey)
+            as? [String: Bool] ?? [:]
         let tableParts = makeAccessibleTable(identifier: "details.table")
         table = tableParts.0
         table.setAccessibilityLabel(String(localized: "Process details"))
         scrollView = tableParts.1
         let hasSavedLayout = autosaveName.map {
-            UserDefaults.standard.object(forKey: "NSTableView Columns v3 \($0)") != nil
+            (preferenceStore ?? .standard).object(forKey: "NSTableView Columns v3 \($0)") != nil
         } ?? false
-        // Executable path is the last column so it alone absorbs spare width (lastColumnOnly autoresizing).
+        // Preserve column widths across window and capability changes.
+        table.columnAutoresizingStyle = .noColumnAutoresizing
         model = AccessibleTableModel(table: table, columns: [
-            TableColumnSpec("name", String(localized: "Process"), width: 170),
-            TableColumnSpec("pid", String(localized: "PID"), width: 56, alignment: .right),
-            TableColumnSpec("owner", String(localized: "Owner"), width: 84),
-            TableColumnSpec("parent", String(localized: "Parent PID"), width: 70, alignment: .right),
-            TableColumnSpec("threads", String(localized: "Threads"), width: 66, alignment: .right),
-            TableColumnSpec("arch", String(localized: "Architecture"), width: 92),
-            TableColumnSpec("cpu-time", String(localized: "CPU Time"), width: 78, alignment: .right),
-            TableColumnSpec("cpu", String(localized: "CPU"), width: 60, alignment: .right),
-            TableColumnSpec("memory", String(localized: "Memory"), width: 80, alignment: .right),
-            TableColumnSpec("disk", String(localized: "Disk"), width: 92, alignment: .right),
-            TableColumnSpec("network", String(localized: "Network"), width: 92, alignment: .right),
-            TableColumnSpec("gpu", String(localized: "GPU"), width: 80, alignment: .right),
-            TableColumnSpec("path", String(localized: "Executable path"), width: 180)
+            TableColumnSpec("name", String(localized: "Process"), width: 130),
+            TableColumnSpec("pid", String(localized: "PID"), width: 52, alignment: .right),
+            TableColumnSpec("owner", String(localized: "Owner"), width: 68),
+            TableColumnSpec("parent", String(localized: "Parent PID"), width: 58, alignment: .right),
+            TableColumnSpec("threads", String(localized: "Threads"), width: 58, alignment: .right),
+            TableColumnSpec("arch", String(localized: "Architecture"), width: 82),
+            TableColumnSpec("cpu-time", String(localized: "CPU Time"), width: 72, alignment: .right),
+            TableColumnSpec("cpu", String(localized: "CPU"), width: 52, alignment: .right),
+            TableColumnSpec("memory", String(localized: "Memory"), width: 70, alignment: .right),
+            TableColumnSpec("disk", String(localized: "Disk"), width: 80, alignment: .right),
+            TableColumnSpec("network", String(localized: "Network"), width: 80, alignment: .right),
+            TableColumnSpec("gpu", String(localized: "GPU"), width: 60, alignment: .right),
+            TableColumnSpec("path", String(localized: "Executable path"), width: 120)
         ], autosaveName: autosaveName, showsIconsInFirstColumn: true)
         if !hasSavedLayout {
             model.setColumnHidden("threads", true)
             model.setColumnHidden("arch", true)
             model.setColumnHidden("cpu-time", true)
+            model.setColumnHidden("path", true)
         }
-        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.tableColumns.first { $0.identifier.rawValue == "path" }?.minWidth = 120
         super.init(nibName: nil, bundle: nil)
         model.onSelectionChanged = { [weak self] rowID in
             self?.selectedRowID = rowID
             self?.selectedProcessIdentity = rowID.flatMap { self?.processIdentityByRowID[$0] }
+        }
+        model.onUserColumnVisibilityChanged = { [weak self] key, hidden in
+            self?.setColumnVisibilityPreference(key, hidden: hidden)
         }
         contextMenu.delegate = self
         // Items set their own enabled state (Reveal, Copy Path, Quit).
@@ -100,7 +118,7 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
 
         let header = UIComponents.header(
             title: String(localized: "Details"),
-            subtitle: String(localized: "Flat process inventory with owner, parent, executable path, and available resource columns.")
+            subtitle: String(localized: "Flat process inventory with owner, parent, and available resource columns. Show the executable path from the column menu.")
         )
         capability.setTextAccessibilityIdentifier("details.capability-state")
         capability.setMessage(String(localized: "Waiting for process data"), style: .info)
@@ -122,79 +140,123 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
         currentSnapshot = snapshot
         let networkCapability = snapshot.capabilities[.processNetwork]
         let gpuCapability = snapshot.capabilities[.processGPUTime]
-        let sorted = snapshot.processes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        let rows = sorted.map { process -> AccessibleTableRow in
-            let network = process.advancedMetrics[.processNetwork] ?? MetricReading(
-                unavailable: .bytesPerSecond,
-                timestamp: snapshot.timestamp,
-                reason: networkCapability?.reason ?? .notCollected,
-                detail: networkCapability?.detail
-            )
-            let gpu = process.advancedMetrics[.processGPUTime] ?? MetricReading(
-                unavailable: .seconds,
-                timestamp: snapshot.timestamp,
-                reason: gpuCapability?.reason ?? .notCollected,
-                detail: gpuCapability?.detail
-            )
-            let diskValues = [process.diskReadBytesPerSecond.value, process.diskWriteBytesPerSecond.value].compactMap { $0 }
-            let diskSortKey = ComparableSortKey.numeric(diskValues.isEmpty ? nil : diskValues.reduce(0, +))
-            // Cells show the number (or "—"); the reason for a partial or missing value goes to the tooltip.
-            let cpu = MetricCellPresentation(process.cpuPercent)
-            let memory = MetricCellPresentation(process.memoryBytes)
-            let disk = ProcessRowModel.diskPresentation(read: process.diskReadBytesPerSecond,
-                                                      write: process.diskWriteBytesPerSecond)
-            let networkCell = MetricCellPresentation(network)
-            let gpuCell = MetricCellPresentation(gpu)
-            let threadText = process.threadCount.map { String($0) } ?? "—"
-            let archText = ProcessInspectorModel.architectureLabel(process.architecture)
-            let cpuTimeReading = process.cpuTotalSeconds
-                ?? MetricReading(unavailable: .seconds, timestamp: snapshot.timestamp, reason: .notCollected)
-            let cpuTimeCell = MetricCellPresentation(cpuTimeReading)
-            return AccessibleTableRow(
-                id: "details.process.\(process.id.pid)",
-                values: [
-                    process.name,
-                    String(process.id.pid),
-                    UIFormat.ownerName(process.ownerUID),
-                    process.parentIdentity.map { String($0.pid) } ?? "—",
-                    threadText,
-                    archText,
-                    cpuTimeCell.valueText,
-                    cpu.valueText,
-                    memory.valueText,
-                    disk.valueText,
-                    networkCell.valueText,
-                    gpuCell.valueText,
-                    process.executablePath ?? String(localized: "Unavailable")
-                ],
-                sortKeys: [
-                    .text(process.name),
-                    .number(Double(process.id.pid)),
-                    .text(UIFormat.ownerName(process.ownerUID)),
-                    .numeric(process.parentIdentity.map { Double($0.pid) }),
-                    .numeric(process.threadCount.map { Double($0) }),
-                    .text(archText),
-                    .numeric(process.cpuTotalSeconds?.value),
-                    .numeric(process.cpuPercent.value),
-                    .numeric(process.memoryBytes.value),
-                    diskSortKey,
-                    .numeric(network.value),
-                    .numeric(gpu.value),
-                    .text(process.executablePath ?? String(localized: "Unavailable"))
-                ],
-                icon: AppIconProvider.icon(forBundlePath: DetailsPresentation.appBundlePath(forExecutable: process.executablePath)),
-                cellDetails: [
-                    nil, nil, nil, nil, nil, nil,
-                    AccessibleTableCellDetail(cpuTimeCell),
-                    AccessibleTableCellDetail(cpu),
-                    AccessibleTableCellDetail(memory),
-                    AccessibleTableCellDetail(disk),
-                    AccessibleTableCellDetail(networkCell),
-                    AccessibleTableCellDetail(gpuCell),
-                    nil
-                ]
-            )
+        rowBuildGeneration &+= 1
+        let generation = rowBuildGeneration
+        rowFormattingTask?.cancel()
+        applyColumnVisibility(networkUnavailable: isUnavailable(networkCapability),
+                              gpuUnavailable: isUnavailable(gpuCapability))
+        updateCapabilityBanner(snapshot: snapshot)
+
+        if snapshot.processes.count < Self.asynchronousFormattingThreshold {
+            let sorted = Self.sortedProcesses(snapshot.processes)
+            installRows(sorted: sorted, rows: sorted.map { makeRow($0, snapshot: snapshot) })
+            refreshInspector()
+            return
         }
+
+        rowFormattingTask = Task { @MainActor [weak self] in
+            let sorted = await Task.detached(priority: .userInitiated) {
+                Self.sortedProcesses(snapshot.processes)
+            }.value
+            guard let self, !Task.isCancelled, self.rowBuildGeneration == generation else { return }
+
+            var rows: [AccessibleTableRow] = []
+            rows.reserveCapacity(sorted.count)
+            for start in stride(from: 0, to: sorted.count, by: Self.formattingBatchSize) {
+                guard !Task.isCancelled, self.rowBuildGeneration == generation else { return }
+                let end = min(start + Self.formattingBatchSize, sorted.count)
+                rows.append(contentsOf: sorted[start..<end].map { self.makeRow($0, snapshot: snapshot) })
+                await Task.yield()
+            }
+            guard !Task.isCancelled, self.rowBuildGeneration == generation else { return }
+            self.installRows(sorted: sorted, rows: rows)
+            self.refreshInspector()
+            self.rowFormattingTask = nil
+        }
+    }
+
+    nonisolated private static func sortedProcesses(_ processes: [ProcessSnapshot]) -> [ProcessSnapshot] {
+        processes.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func makeRow(_ process: ProcessSnapshot, snapshot: MonitoringSnapshot) -> AccessibleTableRow {
+        let networkCapability = snapshot.capabilities[.processNetwork]
+        let gpuCapability = snapshot.capabilities[.processGPUTime]
+        let network = process.advancedMetrics[.processNetwork] ?? MetricReading(
+            unavailable: .bytesPerSecond,
+            timestamp: snapshot.timestamp,
+            reason: networkCapability?.reason ?? .notCollected,
+            detail: networkCapability?.detail
+        )
+        let gpu = process.advancedMetrics[.processGPUTime] ?? MetricReading(
+            unavailable: .seconds,
+            timestamp: snapshot.timestamp,
+            reason: gpuCapability?.reason ?? .notCollected,
+            detail: gpuCapability?.detail
+        )
+        let diskValues = [process.diskReadBytesPerSecond.value, process.diskWriteBytesPerSecond.value].compactMap { $0 }
+        let diskSortKey = ComparableSortKey.numeric(diskValues.isEmpty ? nil : diskValues.reduce(0, +))
+        // Cells show the number (or "—"); the reason for a partial or missing value goes to the tooltip.
+        let cpu = MetricCellPresentation(process.cpuPercent)
+        let memory = MetricCellPresentation(process.memoryBytes)
+        let disk = ProcessRowModel.diskPresentation(read: process.diskReadBytesPerSecond,
+                                                    write: process.diskWriteBytesPerSecond)
+        let networkCell = MetricCellPresentation(network)
+        let gpuCell = MetricCellPresentation(gpu)
+        let threadText = process.threadCount.map { String($0) } ?? "—"
+        let archText = ProcessInspectorModel.architectureLabel(process.architecture)
+        let cpuTimeReading = process.cpuTotalSeconds
+            ?? MetricReading(unavailable: .seconds, timestamp: snapshot.timestamp, reason: .notCollected)
+        let cpuTimeCell = MetricCellPresentation(cpuTimeReading)
+        let ownerName = UIFormat.ownerName(process.ownerUID)
+        let executablePath = process.executablePath ?? String(localized: "Unavailable")
+        return AccessibleTableRow(
+            id: "details.process.\(process.id.pid)",
+            values: [
+                process.name,
+                String(process.id.pid),
+                ownerName,
+                process.parentIdentity.map { String($0.pid) } ?? "—",
+                threadText,
+                archText,
+                cpuTimeCell.valueText,
+                cpu.valueText,
+                memory.valueText,
+                disk.valueText,
+                networkCell.valueText,
+                gpuCell.valueText,
+                executablePath
+            ],
+            sortKeys: [
+                .text(process.name),
+                .number(Double(process.id.pid)),
+                .text(ownerName),
+                .numeric(process.parentIdentity.map { Double($0.pid) }),
+                .numeric(process.threadCount.map { Double($0) }),
+                .text(archText),
+                .numeric(process.cpuTotalSeconds?.value),
+                .numeric(process.cpuPercent.value),
+                .numeric(process.memoryBytes.value),
+                diskSortKey,
+                .numeric(network.value),
+                .numeric(gpu.value),
+                .text(executablePath)
+            ],
+            icon: AppIconProvider.icon(forBundlePath: DetailsPresentation.appBundlePath(forExecutable: process.executablePath)),
+            cellDetails: [
+                nil, nil, nil, nil, nil, nil,
+                AccessibleTableCellDetail(cpuTimeCell),
+                AccessibleTableCellDetail(cpu),
+                AccessibleTableCellDetail(memory),
+                AccessibleTableCellDetail(disk),
+                AccessibleTableCellDetail(networkCell),
+                AccessibleTableCellDetail(gpuCell),
+                nil
+            ]
+        )
+    }
+
+    private func installRows(sorted: [ProcessSnapshot], rows: [AccessibleTableRow]) {
         processIdentityByRowID = Dictionary(sorted.map {
             ("details.process.\($0.id.pid)", $0.id)
         }, uniquingKeysWith: { first, _ in first })
@@ -205,40 +267,40 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
             ("details.process.\($0.id.pid)", $0)
         }, uniquingKeysWith: { first, _ in first })
         allRows = rows
-        applyColumnVisibility(networkUnavailable: isUnavailable(networkCapability),
-                              gpuUnavailable: isUnavailable(gpuCapability))
+        filterRows()
+    }
 
+    private func updateCapabilityBanner(snapshot: MonitoringSnapshot) {
+        let networkCapability = snapshot.capabilities[.processNetwork]
         let processAvailability = snapshot.capabilities[.processes]
         let time = UIFormat.time(snapshot.timestamp)
         if let processAvailability, !processAvailability.available {
             processesUnavailableText = UIFormat.availability(processAvailability)
             capability.clearButton()
             capability.setMessage(processesUnavailableText, style: .warning)
-        } else {
-            processesUnavailableText = nil
-            // Per-process GPU is never collected, so it is not reported here; its column is simply hidden.
-            var text = "\(sorted.count) processes · updated \(time)"
-            var offersHelperSetup = false
-            if isUnavailable(networkCapability) {
-                if networkNeedsHelper(networkCapability) {
-                    text += " · Per-process network needs the optional helper."
-                    offersHelperSetup = true
-                } else {
-                    text += " · Network: \(UIFormat.availability(networkCapability))"
-                }
-            }
-            // Missing optional features are information with a way forward, not a warning.
-            capability.setMessage(text, style: .info)
-            if offersHelperSetup {
-                capability.setButton(title: String(localized: "Set Up Helper…")) {
-                    NSApp.sendAction(#selector(MainWindowController.showSettings(_:)), to: nil, from: nil)
-                }
+            return
+        }
+
+        processesUnavailableText = nil
+        var text = "\(snapshot.processes.count) processes · updated \(time)"
+        var offersHelperSetup = false
+        if isUnavailable(networkCapability) {
+            if networkNeedsHelper(networkCapability) {
+                text += " · Per-process network needs the optional helper."
+                offersHelperSetup = true
             } else {
-                capability.clearButton()
+                text += " · Network: \(UIFormat.availability(networkCapability))"
             }
         }
-        filterRows()
-        refreshInspector()
+        // Missing optional features are information with a way forward, not a warning.
+        capability.setMessage(text, style: .info)
+        if offersHelperSetup {
+            capability.setButton(title: String(localized: "Set Up Helper…")) {
+                NSApp.sendAction(#selector(MainWindowController.showSettings(_:)), to: nil, from: nil)
+            }
+        } else {
+            capability.clearButton()
+        }
     }
 
     /// True when the network capability is missing because the optional helper is not installed or not running.
@@ -414,16 +476,15 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
         availability?.available == false
     }
 
-    /// Hides the Network and GPU columns while their capability is unavailable; the banner still explains why.
+    /// Capability-based visibility is only the default; an explicit user choice wins across capability changes.
     private func applyColumnVisibility(networkUnavailable: Bool, gpuUnavailable: Bool) {
-        if networkColumnUnavailable != networkUnavailable {
-            model.setColumnHidden("network", networkUnavailable)
-            networkColumnUnavailable = networkUnavailable
-        }
-        if gpuColumnUnavailable != gpuUnavailable {
-            model.setColumnHidden("gpu", gpuUnavailable)
-            gpuColumnUnavailable = gpuUnavailable
-        }
+        model.setColumnHidden("network", columnVisibilityOverrides["network"] ?? networkUnavailable)
+        model.setColumnHidden("gpu", columnVisibilityOverrides["gpu"] ?? gpuUnavailable)
+    }
+
+    private func setColumnVisibilityPreference(_ key: String, hidden: Bool) {
+        columnVisibilityOverrides[key] = hidden
+        columnPreferencesDefaults?.set(columnVisibilityOverrides, forKey: Self.columnVisibilityDefaultsKey)
     }
 
     @objc private func filterRows() {

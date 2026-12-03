@@ -372,7 +372,19 @@ enum PerformancePresenter {
         } else {
             stats.append(MetricStat(label: String(localized: "Logical processors"), value: "\(logical)"))
         }
-        stats.append(MetricStat(label: String(localized: "Processes"), value: "\(snapshot.processes.count)"))
+        let processCountText: String
+        let enumerationAvailable = snapshot.capabilities[.processes]?.available
+            ?? snapshot.discoveryCoverage["processes"]?.complete
+        if enumerationAvailable == true {
+            processCountText = "\(snapshot.processes.count)"
+        } else if enumerationAvailable == false {
+            processCountText = snapshot.processes.isEmpty
+                ? String(localized: "Unavailable")
+                : "\(snapshot.processes.count)+"
+        } else {
+            processCountText = "\(snapshot.processes.count)"
+        }
+        stats.append(MetricStat(label: String(localized: "Processes"), value: processCountText))
         stats.append(MetricStat(label: String(localized: "Uptime"), value: uptimeText()))
         model.stats = stats
 

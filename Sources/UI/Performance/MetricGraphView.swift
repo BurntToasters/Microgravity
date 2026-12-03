@@ -59,6 +59,8 @@ final class MetricGraphView: NSView {
     private var spanLabel: String?
     /// Cursor x in view coordinates while the pointer is over the plot. Nil when not hovering or for `.sparkline`.
     private(set) var hoverX: CGFloat?
+    /// Sample selected by keyboard when the graph has focus.
+    private var keyboardSampleIndex: Int?
     private var hoverArea: NSTrackingArea?
 
     private struct Trace {
@@ -82,7 +84,8 @@ final class MetricGraphView: NSView {
         self.style = style
         super.init(frame: .zero)
         setAccessibilityElement(true)
-        setAccessibilityRole(.image)
+        setAccessibilityRole(style == .detail ? .slider : .image)
+        setAccessibilityHelp(String(localized: "Focus this graph, then use Left and Right Arrow keys to inspect historical samples. Home and End move to the oldest and newest sample."))
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
@@ -96,8 +99,13 @@ final class MetricGraphView: NSView {
         self.mapping = mapping
         self.topLabel = topLabel
         self.spanLabel = spanLabel
+        let sampleCount = series.map { $0.readings.count }.max() ?? 0
+        if let keyboardSampleIndex, !(0..<sampleCount).contains(keyboardSampleIndex) {
+            self.keyboardSampleIndex = nil
+        }
         traceCache = nil
         refreshGapToolTips()
+        updateAccessibilityReadout()
         needsDisplay = true
     }
 
@@ -380,6 +388,40 @@ final class MetricGraphView: NSView {
         hoverArea = area
     }
 
+    override var acceptsFirstResponder: Bool { style == .detail }
+
+    override func mouseDown(with event: NSEvent) {
+        guard style == .detail else { return }
+        window?.makeFirstResponder(self)
+        updateHover(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard style == .detail,
+              let reference = series.max(by: { $0.readings.count < $1.readings.count }),
+              !reference.readings.isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+
+        let lastIndex = reference.readings.count - 1
+        let current = keyboardSampleIndex ?? hoveredSample(in: plotRect())?.index ?? lastIndex
+        let next: Int
+        switch event.keyCode {
+        case 123, 126: next = max(0, current - 1) // Left and Up
+        case 124, 125: next = min(lastIndex, current + 1) // Right and Down
+        case 115: next = 0 // Home
+        case 119: next = lastIndex // End
+        default:
+            super.keyDown(with: event)
+            return
+        }
+        hoverX = nil
+        keyboardSampleIndex = next
+        updateAccessibilityReadout()
+        needsDisplay = true
+    }
+
     override func mouseEntered(with event: NSEvent) {
         updateHover(with: event)
     }
@@ -404,8 +446,20 @@ final class MetricGraphView: NSView {
         guard next != hoverX else { return }
         let wasHovering = hoverX != nil
         hoverX = next
+        if next != nil { keyboardSampleIndex = nil }
         if wasHovering != (next != nil) { refreshGapToolTips() }
+        updateAccessibilityReadout()
         needsDisplay = true
+    }
+
+    private func updateAccessibilityReadout() {
+        guard style == .detail else { return }
+        let index = hoverX.flatMap { _ in hoveredSample(in: plotRect())?.index } ?? keyboardSampleIndex
+        let lines = index.map { Self.readoutLines(series: series, index: $0) } ?? []
+        let value = lines.isEmpty
+            ? String(localized: "No sample selected. Use the arrow keys to inspect history.")
+            : lines.joined(separator: ", ")
+        setAccessibilityValue(value as NSString)
     }
 
     /// The sample nearest the cursor: its index in the reference series (the one with the most readings) and the x it is drawn at.
@@ -425,7 +479,7 @@ final class MetricGraphView: NSView {
 
     /// Vertical rule, a dot per series at the sampled value, and the readout box. Drawn only while hovering.
     private func drawHover(in plot: NSRect, maximum: Double) {
-        guard let hovered = hoveredSample(in: plot) else { return }
+        guard let hovered = inspectedSample(in: plot) else { return }
         let x = hovered.x
 
         let rule = NSBezierPath()
@@ -446,6 +500,18 @@ final class MetricGraphView: NSView {
         }
 
         drawReadout(Self.readoutLines(series: series, index: hovered.index), pointingAt: x, plot: plot)
+    }
+
+    private func inspectedSample(in plot: NSRect) -> (index: Int, x: CGFloat)? {
+        if hoverX != nil { return hoveredSample(in: plot) }
+        guard let keyboardSampleIndex,
+              let reference = series.max(by: { $0.readings.count < $1.readings.count }),
+              reference.readings.indices.contains(keyboardSampleIndex),
+              let end = series.compactMap({ $0.readings.last?.timestamp }).max() else { return nil }
+        let reading = reference.readings[keyboardSampleIndex]
+        guard let x = xPosition(index: keyboardSampleIndex, count: reference.readings.count,
+                                timestamp: reading.timestamp, end: end, plot: plot) else { return nil }
+        return (keyboardSampleIndex, x)
     }
 
     private func drawReadout(_ lines: [String], pointingAt x: CGFloat, plot: NSRect) {

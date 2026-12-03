@@ -127,7 +127,7 @@ final class InventoryViewController: NSViewController, SnapshotUpdating, PageToo
 
         let header = UIComponents.header(
             title: kind.title,
-            subtitle: String(localized: "Read-only. Discovery may be incomplete when locations are protected.")
+            subtitle: String(localized: "Read-only. Process matches use executable paths. Protected items may be missing.")
         )
         banner.setTextAccessibilityIdentifier("\(kind.pageIdentifier).discovery-state")
 

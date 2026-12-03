@@ -14,8 +14,8 @@ final class HistoryInventoryTests: XCTestCase {
     }
 
     func testStatusLabelsAndDotTonesFollowTheStatusColumnContract() {
-        XCTAssertEqual(InventoryLabels.status(.running).label, "Running")
-        XCTAssertEqual(InventoryLabels.status(.running).tone, .positive)
+        XCTAssertEqual(InventoryLabels.status(.running).label, "Matching process found")
+        XCTAssertEqual(InventoryLabels.status(.running).tone, .neutral)
         XCTAssertEqual(InventoryLabels.status(.loaded).label, "Loaded")
         XCTAssertEqual(InventoryLabels.status(.loaded).tone, .positive)
         XCTAssertEqual(InventoryLabels.status(.stopped).label, "Stopped")
@@ -58,7 +58,8 @@ final class HistoryInventoryTests: XCTestCase {
 
         XCTAssertEqual(rows.map(\.name), ["alpha", "Beta", "Gamma"])
         XCTAssertEqual(InventoryRows.ordered(rows, by: .name, ascending: false).map(\.name), ["Gamma", "Beta", "alpha"])
-        XCTAssertEqual(InventoryRows.ordered(rows, by: .state, ascending: true).map(\.status), ["Running", "Stopped", "Unknown"])
+        XCTAssertEqual(InventoryRows.ordered(rows, by: .state, ascending: true).map(\.status),
+                       ["Matching process found", "Stopped", "Unknown"])
         XCTAssertEqual(InventoryRows.ordered(rows, by: nil, ascending: true).map(\.name), rows.map(\.name))
     }
 

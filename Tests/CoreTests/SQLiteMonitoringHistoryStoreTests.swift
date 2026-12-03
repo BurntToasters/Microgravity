@@ -3,9 +3,31 @@ import Darwin
 import SQLite3
 @testable import Microgravity
 
+private final class MutableHistoryTimeZoneProvider: @unchecked Sendable {
+    private let lock = NSLock()
+    private var zone: TimeZone
+
+    init(_ zone: TimeZone) { self.zone = zone }
+
+    func current() -> TimeZone {
+        lock.lock()
+        defer { lock.unlock() }
+        return zone
+    }
+
+    func update(_ zone: TimeZone) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.zone = zone
+    }
+}
+
 final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
     private let utc = TimeZone(secondsFromGMT: 0)!
     private let losAngeles = TimeZone(identifier: "America/Los_Angeles")!
+    private let newYork = TimeZone(identifier: "America/New_York")!
+    private let kiritimati = TimeZone(identifier: "Pacific/Kiritimati")!
+    private let honolulu = TimeZone(identifier: "Pacific/Honolulu")!
 
     /// 2027-01-15 00:00 in America/Los_Angeles (08:00 UTC). Used as a local midnight.
     private let localJanuary15 = Date(timeIntervalSince1970: 1_800_000_000)
@@ -123,6 +145,26 @@ final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
         XCTAssertNil(summary?.cpuSeconds, "the lost interval must stay missing rather than become zero")
     }
 
+    func testUnverifiedApplicationNetworkTrafficProducesHistoryGapWithoutZeroTotal() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
+        let history = makeHistory(databaseURL)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let process = ProcessIdentity(pid: 966, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 0))
+        let group = appGroup(id: "bundle:com.example.uncertain|/Applications/Uncertain.app",
+                             name: "Uncertain", process: process,
+                             networkReceiveReason: .collectionFailed,
+                             networkTransmitReason: .collectionFailed)
+
+        try await history.record(snapshot: snapshotWithGroups([group], at: start))
+        try await history.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(1)))
+
+        let summary = try await history.applicationSummaries(lastDays: 30, through: start.addingTimeInterval(1)).first
+        XCTAssertNil(summary?.networkReceiveBytes, "unverified traffic must not be stored as zero bytes")
+        XCTAssertNil(summary?.networkTransmitBytes, "unverified traffic must not be stored as zero bytes")
+        XCTAssertGreaterThan(summary?.gaps ?? 0, 0, "ambiguous network observations remain visible as history gaps")
+    }
+
     func testBufferedTotalsAreVisibleBeforeFlushAndPersistAfterFlush() async throws {
         let databaseURL = try temporaryDatabaseURL()
         defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
@@ -181,6 +223,73 @@ final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
         let afterNewSample = try await history.summaries(lastDays: 30, through: start.addingTimeInterval(2)).first
         XCTAssertEqual(afterNewSample?.sampleCount, 1)
         XCTAssertNil(afterNewSample?.cpuSeconds)
+    }
+
+    func testResetFromAnotherWriterDropsStaleBufferAndReloadsPostResetBaseline() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
+        let staleWriter = makeHistory(databaseURL)
+        let staleReader = makeHistory(databaseURL)
+        let resetWriter = makeHistory(databaseURL)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let process = ProcessIdentity(pid: 968, startTime: .init(secondsSinceEpoch: 1_800_000_000, microseconds: 0))
+        let group = appGroup(id: "bundle:com.example.reset-writer|/Applications/Reset Writer.app",
+                             name: "Reset Writer", process: process)
+        let seedWriter = makeHistory(databaseURL)
+        try await seedWriter.record(snapshot: snapshotWithGroups([group], at: start, cpuPercent: 50))
+        try await seedWriter.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(1),
+                                                                   cpuPercent: 50))
+        try await seedWriter.flush()
+
+        try await staleWriter.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(2),
+                                                                    cpuPercent: 50))
+        try await staleWriter.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(3),
+                                                                    cpuPercent: 50))
+        try await staleReader.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(2),
+                                                                    cpuPercent: 50))
+        try await staleReader.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(3),
+                                                                    cpuPercent: 50))
+        let buffered = try await staleWriter.summaries(lastDays: 30, through: start.addingTimeInterval(3)).first
+        let persistedReader = makeHistory(databaseURL)
+        let persistedBeforeReset = try await persistedReader.summaries(lastDays: 30,
+            through: start.addingTimeInterval(3)).first
+        XCTAssertEqual(buffered?.sampleCount, 4, "the reader merges persisted and buffered totals")
+        XCTAssertEqual(buffered?.cpuSeconds ?? 0, 4, accuracy: 0.0001)
+        XCTAssertEqual(persistedBeforeReset?.sampleCount, 2)
+
+        try await resetWriter.reset()
+        try await staleWriter.flush()
+
+        let afterStaleFlush = makeHistory(databaseURL)
+        let staleSystemRows = try await afterStaleFlush.summaries(lastDays: 30,
+            through: start.addingTimeInterval(3))
+        let staleApplicationRows = try await afterStaleFlush.applicationSummaries(lastDays: 30,
+            through: start.addingTimeInterval(3))
+        XCTAssertTrue(staleSystemRows.isEmpty,
+            "a stale writer must not restore pre-reset system history")
+        XCTAssertTrue(staleApplicationRows.isEmpty,
+            "a stale writer must not restore pre-reset application history")
+        let staleReaderSystemRows = try await staleReader.summaries(lastDays: 30,
+            through: start.addingTimeInterval(3))
+        let staleReaderApplicationRows = try await staleReader.applicationSummaries(lastDays: 30,
+            through: start.addingTimeInterval(3))
+        XCTAssertTrue(staleReaderSystemRows.isEmpty,
+            "a separate reader must stop showing pre-reset system history")
+        XCTAssertTrue(staleReaderApplicationRows.isEmpty,
+            "a separate reader must stop showing pre-reset application history")
+        try await staleReader.flush()
+
+        try await staleWriter.record(snapshot: snapshotWithGroups([group], at: start.addingTimeInterval(4),
+                                                                    cpuPercent: 50))
+        try await staleWriter.flush()
+        let reopened = makeHistory(databaseURL)
+        let system = try await reopened.summaries(lastDays: 30, through: start.addingTimeInterval(4)).first
+        let application = try await reopened.applicationSummaries(lastDays: 30,
+            through: start.addingTimeInterval(4)).first
+        XCTAssertEqual(system?.sampleCount, 1, "only the post-reset sample should persist")
+        XCTAssertNil(system?.cpuSeconds, "the stale pre-reset baseline must not bridge the reset")
+        XCTAssertEqual(application?.sampleCount, 1, "application history should resume after reset")
+        XCTAssertNil(application?.cpuSeconds, "application CPU must not bridge the reset")
     }
 
     func testInMemoryBaselineReloadsAfterAnotherStoreCommits() async throws {
@@ -356,6 +465,134 @@ final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
             XCTAssertEqual(summaries.map(\.dayStart), expectedDays)
             XCTAssertEqual(summaries.map(\.networkReceiveBytes), [100, 100])
         }
+    }
+
+    func testPersistedLocalDaysRemainVisibleAfterTravelBetweenLosAngelesAndNewYork() async throws {
+        let losAngelesCalendar = calendar(losAngeles)
+        let newYorkCalendar = calendar(newYork)
+        let cases: [(source: TimeZone, sourceCalendar: Calendar,
+                     destination: TimeZone, destinationCalendar: Calendar)] = [
+            (losAngeles, losAngelesCalendar, newYork, newYorkCalendar),
+            (newYork, newYorkCalendar, losAngeles, losAngelesCalendar),
+            (kiritimati, calendar(kiritimati), honolulu, calendar(honolulu)),
+            (honolulu, calendar(honolulu), kiritimati, calendar(kiritimati))
+        ]
+
+        for (source, sourceCalendar, destination, destinationCalendar) in cases {
+            let databaseURL = try temporaryDatabaseURL()
+            defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
+            let sourceDay = sourceCalendar.date(from: DateComponents(year: 2027, month: 1, day: 15))!
+            let destinationDay = destinationCalendar.date(from: DateComponents(year: 2027, month: 1, day: 15))!
+            let sampleTime = sourceDay.addingTimeInterval(12 * 3_600)
+            let process = ProcessIdentity(pid: 969,
+                startTime: .init(secondsSinceEpoch: Int64(sampleTime.timeIntervalSince1970), microseconds: 0))
+            let group = appGroup(id: "bundle:com.example.travel|/Applications/Travel.app",
+                                 name: "Travel", process: process, at: sampleTime)
+            let writer = SQLiteMonitoringHistoryStore(databaseURL: databaseURL, timeZone: source)
+            try await writer.record(snapshot: snapshotWithGroups([group], at: sampleTime, cpuPercent: 50))
+            try await writer.record(snapshot: snapshotWithGroups([group], at: sampleTime.addingTimeInterval(1),
+                                                                   cpuPercent: 50))
+            try await writer.flush()
+
+            let reader = SQLiteMonitoringHistoryStore(databaseURL: databaseURL, timeZone: destination)
+            let through = destinationDay.addingTimeInterval(12 * 3_600)
+            let system = try await reader.summaries(lastDays: 30, through: through)
+            let applications = try await reader.applicationSummaries(lastDays: 30, through: through)
+            XCTAssertEqual(system.map(\.dayStart), [destinationDay],
+                           "the stored local day should remain visible after either travel direction")
+            XCTAssertEqual(system.first?.sampleCount, 2)
+            XCTAssertEqual(system.first?.cpuSeconds ?? 0, 2, accuracy: 0.0001)
+            XCTAssertEqual(applications.map(\.dayStart), [destinationDay],
+                           "application history should return one matching local day")
+            XCTAssertEqual(applications.first?.sampleCount, 2)
+            XCTAssertEqual(applications.first?.cpuSeconds ?? 0, 2, accuracy: 0.0001)
+        }
+    }
+
+    func testHistoryDateKeysStayStableAcrossDateLineTimeZones() {
+        let date = DateComponents(year: 2027, month: 1, day: 15)
+        let zones = [losAngeles, newYork, kiritimati, honolulu]
+        let keys = zones.map { zone in
+            let zoneCalendar = calendar(zone)
+            let localDay = zoneCalendar.date(from: date)!
+            return HistoryDayCalendar.dayKey(containing: localDay, in: zoneCalendar)
+        }
+        XCTAssertEqual(Set(keys).count, 1,
+                       "buffer and database keys use the date label rather than a zone's midnight instant")
+        XCTAssertEqual(keys.first, 20_270_115)
+        let renderedInHonolulu = HistoryDayCalendar.dayStart(forKey: keys[0], in: calendar(honolulu))
+        let components = calendar(honolulu).dateComponents([.year, .month, .day], from: renderedInHonolulu)
+        XCTAssertEqual(components.year, 2027)
+        XCTAssertEqual(components.month, 1)
+        XCTAssertEqual(components.day, 15)
+    }
+
+    func testDifferentDateLabelsWithSameMidnightInstantRemainSeparate() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
+        let kiritimatiCalendar = calendar(kiritimati)
+        let honoluluCalendar = calendar(honolulu)
+        let kiritimatiDay = kiritimatiCalendar.date(from: DateComponents(year: 2027, month: 1, day: 15))!
+        let honoluluDay = honoluluCalendar.date(from: DateComponents(year: 2027, month: 1, day: 14))!
+        XCTAssertEqual(kiritimatiDay, honoluluDay, "these different local dates share the same absolute midnight")
+
+        let appID = "bundle:com.example.date-line|/Applications/Date Line.app"
+        let kiritimatiProcess = ProcessIdentity(pid: 971,
+            startTime: .init(secondsSinceEpoch: Int64(kiritimatiDay.timeIntervalSince1970), microseconds: 0))
+        let honoluluProcess = ProcessIdentity(pid: 972,
+            startTime: .init(secondsSinceEpoch: Int64(honoluluDay.timeIntervalSince1970), microseconds: 0))
+        let kiritimatiSample = kiritimatiDay.addingTimeInterval(12 * 3_600)
+        let honoluluSample = honoluluDay.addingTimeInterval(12 * 3_600)
+        let kiritimatiGroup = appGroup(id: appID, name: "Date Line", process: kiritimatiProcess,
+                                       at: kiritimatiSample)
+        let honoluluGroup = appGroup(id: appID, name: "Date Line", process: honoluluProcess,
+                                     at: honoluluSample)
+        let eastWriter = SQLiteMonitoringHistoryStore(databaseURL: databaseURL, timeZone: kiritimati)
+        let westWriter = SQLiteMonitoringHistoryStore(databaseURL: databaseURL, timeZone: honolulu)
+        for (writer, group, sample) in [(eastWriter, kiritimatiGroup, kiritimatiSample),
+                                        (westWriter, honoluluGroup, honoluluSample)] {
+            try await writer.record(snapshot: snapshotWithGroups([group], at: sample, cpuPercent: 50))
+            try await writer.record(snapshot: snapshotWithGroups([group], at: sample.addingTimeInterval(1),
+                                                                   cpuPercent: 50))
+            try await writer.flush()
+        }
+
+        let reader = SQLiteMonitoringHistoryStore(databaseURL: databaseURL, timeZone: honolulu)
+        let through = honoluluDay.addingTimeInterval(24 * 3_600)
+        let system = try await reader.summaries(lastDays: 30, through: through)
+        let applications = try await reader.applicationSummaries(lastDays: 30, through: through)
+        let expectedDays = [honoluluDay, honoluluCalendar.date(byAdding: .day, value: 1, to: honoluluDay)!]
+        XCTAssertEqual(system.map(\.dayStart), expectedDays)
+        XCTAssertEqual(system.map(\.sampleCount), [2, 2])
+        XCTAssertEqual(applications.map(\.dayStart), expectedDays)
+        XCTAssertEqual(applications.map(\.sampleCount), [2, 2])
+    }
+
+    func testPendingHistorySurvivesLiveDateLineTimeZoneChange() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
+        let timeZoneProvider = MutableHistoryTimeZoneProvider(kiritimati)
+        let sourceDay = calendar(kiritimati).date(from: DateComponents(year: 2027, month: 1, day: 15))!
+        let sampleTime = sourceDay.addingTimeInterval(12 * 3_600)
+        let process = ProcessIdentity(pid: 970,
+            startTime: .init(secondsSinceEpoch: Int64(sampleTime.timeIntervalSince1970), microseconds: 0))
+        let group = appGroup(id: "bundle:com.example.pending-travel|/Applications/Pending Travel.app",
+                             name: "Pending Travel", process: process, at: sampleTime)
+        let history = SQLiteMonitoringHistoryStore(databaseURL: databaseURL,
+            timeZoneProvider: { timeZoneProvider.current() })
+        try await history.record(snapshot: snapshotWithGroups([group], at: sampleTime, cpuPercent: 50))
+        try await history.record(snapshot: snapshotWithGroups([group], at: sampleTime.addingTimeInterval(1),
+                                                                 cpuPercent: 50))
+
+        timeZoneProvider.update(honolulu)
+        let destinationDay = calendar(honolulu).date(from: DateComponents(year: 2027, month: 1, day: 15))!
+        let through = destinationDay.addingTimeInterval(12 * 3_600)
+        let system = try await history.summaries(lastDays: 30, through: through)
+        let applications = try await history.applicationSummaries(lastDays: 30, through: through)
+        XCTAssertEqual(system.map(\.dayStart), [destinationDay])
+        XCTAssertEqual(system.first?.sampleCount, 2)
+        XCTAssertEqual(applications.map(\.dayStart), [destinationDay])
+        XCTAssertEqual(applications.first?.sampleCount, 2)
     }
 
     func testRetentionRemovesExpiredDaysAndResetClearsRows() async throws {
@@ -675,6 +912,80 @@ final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
         sqlite3_close(database)
     }
 
+    func testVersionSixDatabaseMigratesLocalDatesAndAddsResetGeneration() async throws {
+        let databaseURL = try temporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
+        let losAngelesCalendar = calendar(losAngeles)
+        let localDay = losAngelesCalendar.date(from: DateComponents(year: 2026, month: 8, day: 12))!
+        let localDayKey = Int64(localDay.timeIntervalSince1970)
+
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
+        let versionSixSQL = """
+        CREATE TABLE daily_totals (
+            day_start INTEGER PRIMARY KEY NOT NULL, cpu_seconds REAL,
+            disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+            network_receive_bytes INTEGER, network_transmit_bytes INTEGER,
+            sample_count INTEGER NOT NULL DEFAULT 0, gaps INTEGER NOT NULL DEFAULT 0,
+            counter_resets INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO daily_totals VALUES(\(localDayKey), 7, NULL, NULL, NULL, NULL, 3, 0, 0);
+        CREATE TABLE application_daily_totals (
+            day_start INTEGER NOT NULL, application_id TEXT NOT NULL,
+            application_name TEXT NOT NULL, executable_path TEXT, association TEXT NOT NULL,
+            cpu_seconds REAL, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+            network_receive_bytes INTEGER, network_transmit_bytes INTEGER,
+            sample_count INTEGER NOT NULL DEFAULT 0, gaps INTEGER NOT NULL DEFAULT 0,
+            counter_resets INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day_start, application_id)
+        );
+        INSERT INTO application_daily_totals VALUES(\(localDayKey), 'bundle:com.example.v6', 'Local Day',
+            '/Applications/Local Day.app', 'applicationBundle', 3, NULL, NULL, NULL, NULL, 2, 0, 0);
+        CREATE TABLE history_reset_state (
+            state_id INTEGER PRIMARY KEY CHECK(state_id = 1), reset_timestamp REAL NOT NULL
+        );
+        INSERT INTO history_reset_state VALUES(1, 0);
+        PRAGMA user_version = 6;
+        """
+        XCTAssertEqual(sqlite3_exec(database, versionSixSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(database)
+
+        let history = makeHistory(databaseURL, timeZone: losAngeles)
+        let summaries = try await history.summaries(lastDays: 30,
+            through: localDay.addingTimeInterval(12 * 3_600))
+        XCTAssertEqual(summaries.map(\.dayStart), [localDay], "schema 6 local dates must remain visible")
+        XCTAssertEqual(summaries.first?.cpuSeconds ?? 0, 7, accuracy: 0.0001)
+        XCTAssertEqual(summaries.first?.sampleCount, 3)
+        let applications = try await history.applicationSummaries(lastDays: 30,
+            through: localDay.addingTimeInterval(12 * 3_600))
+        XCTAssertEqual(applications.map(\.dayStart), [localDay])
+        XCTAssertEqual(applications.first?.application.name, "Local Day")
+        XCTAssertEqual(applications.first?.sampleCount, 2)
+
+        XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(database, "PRAGMA user_version", -1, &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(statement, 0), SQLiteMonitoringHistoryStore.schemaVersion)
+        sqlite3_finalize(statement)
+        XCTAssertEqual(sqlite3_prepare_v2(database,
+            "SELECT reset_generation FROM history_reset_state WHERE state_id = 1", -1, &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int64(statement, 0), 0)
+        sqlite3_finalize(statement)
+        XCTAssertEqual(sqlite3_prepare_v2(database, "SELECT day_key FROM daily_totals", -1,
+                                          &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int64(statement, 0), historyDayKey(for: localDay, in: losAngeles))
+        sqlite3_finalize(statement)
+        XCTAssertEqual(sqlite3_prepare_v2(database,
+            "SELECT day_key FROM application_daily_totals", -1, &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int64(statement, 0), historyDayKey(for: localDay, in: losAngeles))
+        sqlite3_finalize(statement)
+        sqlite3_close(database)
+    }
+
     func testUnknownOlderSchemaFailsClosed() async throws {
         let databaseURL = try temporaryDatabaseURL()
         defer { try? FileManager.default.removeItem(at: databaseURL.deletingLastPathComponent()) }
@@ -782,11 +1093,16 @@ final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
         return calendar
     }
 
+    private func historyDayKey(for date: Date, in timeZone: TimeZone) -> Int64 {
+        HistoryDayCalendar.dayKey(containing: date, in: calendar(timeZone))
+    }
+
     private func insertExpiredDailyTotal(dayStart: Date, at databaseURL: URL) throws {
         var database: OpaquePointer?
         XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
         defer { sqlite3_close(database) }
-        let sql = "INSERT INTO daily_totals (day_start, sample_count) VALUES (\(Int64(dayStart.timeIntervalSince1970)), 1)"
+        let key = historyDayKey(for: dayStart, in: utc)
+        let sql = "INSERT INTO daily_totals (day_key, sample_count) VALUES (\(key), 1)"
         XCTAssertEqual(sqlite3_exec(database, sql, nil, nil, nil), SQLITE_OK)
     }
 
@@ -795,10 +1111,10 @@ final class SQLiteMonitoringHistoryStoreTests: XCTestCase {
         XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
         defer { sqlite3_close(database) }
         var statement: OpaquePointer?
-        XCTAssertEqual(sqlite3_prepare_v2(database, "SELECT COUNT(*) FROM daily_totals WHERE day_start = ?",
+        XCTAssertEqual(sqlite3_prepare_v2(database, "SELECT COUNT(*) FROM daily_totals WHERE day_key = ?",
                                           -1, &statement, nil), SQLITE_OK)
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_int64(statement, 1, Int64(dayStart.timeIntervalSince1970))
+        sqlite3_bind_int64(statement, 1, historyDayKey(for: dayStart, in: utc))
         XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
         return Int(sqlite3_column_int64(statement, 0))
     }

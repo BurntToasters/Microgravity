@@ -31,7 +31,7 @@ enum InventoryColumn: String, CaseIterable {
 
 /// Colour meaning of a status dot. Mapped to system colours by the table.
 enum InventoryStatusTone: Equatable {
-    /// Running or loaded (green).
+    /// A confirmed loaded state (green).
     case positive
     /// Stopped (orange).
     case caution
@@ -52,7 +52,8 @@ enum InventoryLabels {
 
     static func status(_ state: DiscoveredEntryState) -> (label: String, tone: InventoryStatusTone) {
         switch state {
-        case .running: return (String(localized: "Running"), .positive)
+        // Read-only discovery compares executable paths and cannot identify which launchd job started it.
+        case .running: return (String(localized: "Matching process found"), .neutral)
         case .loaded: return (String(localized: "Loaded"), .positive)
         case .stopped: return (String(localized: "Stopped"), .caution)
         case .unknown: return (String(localized: "Unknown"), .neutral)

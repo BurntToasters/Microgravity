@@ -36,6 +36,13 @@ enum TerminationService {
         case unavailable
     }
 
+    enum InstalledRuleStatus: Equatable {
+        case matching
+        case missing
+        case mismatched
+        case unavailable(OSStatus)
+    }
+
     private static let consumedAuthorizations = ConsumedAuthorizationStore()
     private static let rightRegistration = RightRegistrationStore()
     private static let authorizationLifetime: TimeInterval = 10 * 60
@@ -152,13 +159,36 @@ enum TerminationService {
         "comment": "Microgravity needs an administrator to quit a process owned by another user.",
     ] }
 
+    /// A read-only view of the effective installed policy. AuthorizationRightGet
+    /// reports errAuthorizationDenied when no definition exists; that is distinct
+    /// from an installed rule that matches or weakens the requested policy.
+    static func installedRuleStatus() -> InstalledRuleStatus {
+        terminationRightName.withCString { name in
+            var existing: CFDictionary?
+            let status = AuthorizationRightGet(name, &existing)
+            return classifyInstalledRule(status: status, rule: existing as? [String: Any])
+        }
+    }
+
+    /// Kept pure so missing, healthy, weakened, and unreadable policy states can
+    /// be tested without installing or changing an authorization database rule.
+    static func classifyInstalledRule(status: OSStatus, rule: [String: Any]?) -> InstalledRuleStatus {
+        if status == errAuthorizationSuccess {
+            guard let rule else { return .missing }
+            return ruleMatches(rule) ? .matching : .mismatched
+        }
+        if status == errAuthorizationDenied { return .missing }
+        return .unavailable(status)
+    }
+
     /// True when a stored rule keeps the security-relevant settings of `terminationRule`.
-    /// Absent allow-root defaults to false; absent shared or timeout default to weaker values.
+    /// Missing values fail closed unless their authorization default is at least as restrictive.
     static func ruleMatches(_ rule: [String: Any]) -> Bool {
         rule["class"] as? String == "user" && rule["group"] as? String == "admin"
             && (rule["allow-root"] as? Bool ?? false) == false
             && (rule["authenticate-user"] as? Bool ?? true) == true
             && rule["shared"] as? Bool == false && rule["timeout"] as? Int == 0
+            && rule["session-owner"] as? Bool == false
     }
 
     /// Registers the terminate right in the authorization database once, on first use.
@@ -167,9 +197,7 @@ enum TerminationService {
     private static func registerTerminationRightIfNeeded() -> Bool {
         rightRegistration.register {
             terminationRightName.withCString { name in
-                var existing: CFDictionary?
-                if AuthorizationRightGet(name, &existing) == errAuthorizationSuccess,
-                   let stored = existing as? [String: Any], ruleMatches(stored) { return true }
+                if installedRuleStatus() == .matching { return true }
                 var reference: AuthorizationRef?
                 guard AuthorizationCreate(nil, nil, [], &reference) == errAuthorizationSuccess, let reference else { return false }
                 defer { AuthorizationFree(reference, []) }

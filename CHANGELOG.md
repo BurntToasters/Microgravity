@@ -5,8 +5,8 @@
 
 | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS |
 | :-- |
-| **ZIP: [universal](https://github.com/BurntToasters/Microgravity/releases/download/v0.3.0/Microgravity-0.3.0.zip)** |
-| **Checksums: [SHA256SUMS](https://github.com/BurntToasters/Microgravity/releases/download/v0.3.0/SHA256SUMS) / [GPG signature](https://github.com/BurntToasters/Microgravity/releases/download/v0.3.0/SHA256SUMS.asc)** |
+| **ZIP: [universal](https://github.com/BurntToasters/Microgravity/releases/download/v0.3.1/Microgravity-0.3.1.zip)** |
+| **Checksums: [SHA256SUMS](https://github.com/BurntToasters/Microgravity/releases/download/v0.3.1/SHA256SUMS) / [GPG signature](https://github.com/BurntToasters/Microgravity/releases/download/v0.3.1/SHA256SUMS.asc)** |
 
 > Requires macOS 14 or later. The universal build runs natively on Apple silicon and Intel Macs.
 
@@ -18,6 +18,22 @@
 
 ### ℹ️ Enjoying Microgravity? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 <!-- downloads:end -->
+
+## 0.3.1
+
+- **Network:** Per-process traffic is shown only when the same process lifetime covers the measured interval. Stale or ambiguous frames no longer create idle zero rates, and gaps remain visible in process groups and App History.
+- **App History:** A reset generation prevents another running Microgravity instance from restoring samples that were cleared. Samples collected after the reset continue to save.
+- **App History:** Daily records remain visible when the Mac changes time zones, while local-day ranges still follow daylight-saving transitions.
+- **Processes:** CPU, Memory, Disk and Network summary buttons now have full-size hit areas, accessible names and keyboard shortcuts (`⌘⌥1` through `⌘⌥4`).
+- **Performance:** The one-hour graph retains both ends of its window at the fastest sampling interval, including when the interval changes.
+- **Performance:** Component power uses each energy counter's matching elapsed time, so irregular counter updates do not distort watts.
+- **Performance:** A failed process census shows unavailable, and partial coverage is marked as partial instead of looking like a complete count.
+- **Details:** Network and GPU column choices are remembered across capability changes.
+- **Startup and Services:** Discovery labels a matching executable as “Matching process found” instead of claiming it identified a running launch job.
+- **Users:** The Users page explains that terminal sessions are reported and GUI or Fast User Switching coverage can be incomplete.
+- **Helper:** The installed administrator policy is reused only when its session-owner and other security settings match. If policy registration is unavailable, the helper sends no signal.
+- **Updates:** Sparkle requires publisher-signed update feeds and verifies the signed archive before extraction.
+- **Settings:** If restarting after Reset All Settings fails, saving preferences during the still-open session no longer clears them at quit.
 
 ## 0.3.0
 

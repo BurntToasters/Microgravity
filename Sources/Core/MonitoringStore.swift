@@ -2,7 +2,9 @@ import Foundation
 
 @MainActor
 public final class DefaultMonitoringStore: MonitoringStore {
-    public static let maximumGraphSamples = 3600
+    public static let maximumGraphDuration: TimeInterval = 3_600
+    /// A 0.5-second cadence needs 7,201 samples to show both ends of the one-hour window.
+    public static let maximumGraphSamples = 7_201
     private static let historySummaryRefreshInterval: TimeInterval = 20
 
     private struct HistorySummaryCache {
@@ -188,6 +190,10 @@ public final class DefaultMonitoringStore: MonitoringStore {
         latestSnapshot = snapshot
         graphSamples.append(MonitoringGraphSample(snapshot: graphGapPending
             ? snapshot.markingHistoryGap(markingAdvancedMetrics: true) : snapshot))
+        let cutoff = snapshot.timestamp.addingTimeInterval(-Self.maximumGraphDuration)
+        if let firstRetained = graphSamples.firstIndex(where: { $0.timestamp >= cutoff }), firstRetained > 0 {
+            graphSamples.removeFirst(firstRetained)
+        }
         if graphSamples.count > Self.maximumGraphSamples {
             graphSamples.removeFirst(graphSamples.count - Self.maximumGraphSamples)
         }

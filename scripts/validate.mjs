@@ -207,6 +207,8 @@ export function validateWorkspace({ release = false, bundle = null } = {}) {
   add(failures, infoPlist.includes("$(MARKETING_VERSION)") && infoPlist.includes("$(CURRENT_PROJECT_VERSION)"), "Info.plist version fields must come from package.json version metadata");
   add(failures, new RegExp(`<key>CFBundleIconName</key>\\s*<string>${appIconName}</string>`).test(infoPlist), `Info.plist must declare CFBundleIconName ${appIconName}`);
   add(failures, infoPlist.includes("$(SPARKLE_PUBLIC_KEY)"), "Info.plist must use the configured Sparkle public key");
+  add(failures, /<key>SURequireSignedFeed<\/key>\s*<true\/>/.test(infoPlist), "Sparkle must reject update metadata without a publisher-signed feed");
+  add(failures, /<key>SUVerifyUpdateBeforeExtraction<\/key>\s*<true\/>/.test(infoPlist), "Sparkle must verify signed updates before extraction when signed feeds are required");
   add(failures, infoPlist.includes("$(SPARKLE_ENABLE_AUTOMATIC_CHECKS)"), "Sparkle automatic checks must be controlled by build configuration");
   add(failures, versionConfig.includes("SPARKLE_ENABLE_AUTOMATIC_CHECKS = NO"), "Sparkle automatic checks must default off until a public key is configured");
   add(failures, versionConfig.includes("SPARKLE_PUBLIC_KEY = $(MICROGRAVITY_SPARKLE_PUBLIC_KEY)"), "Sparkle public key must come from Microgravity environment configuration");
@@ -272,6 +274,8 @@ export function validateWorkspace({ release = false, bundle = null } = {}) {
       add(failures, assetEntries.some((entry) => entry.AssetType === "Icon Image" && entry.Name === appIconName), `built app Assets.car has no ${appIconName} app icon`);
       const automaticChecks = bundleValue(bundle, "SUEnableAutomaticChecks").toLowerCase();
       const sparkleKey = bundleValue(bundle, "SUPublicEDKey");
+      add(failures, bundleValue(bundle, "SURequireSignedFeed").toLowerCase() === "true", "built app must require publisher-signed Sparkle feeds");
+      add(failures, bundleValue(bundle, "SUVerifyUpdateBeforeExtraction").toLowerCase() === "true", "built app must verify signed Sparkle updates before extraction");
       if (!sparkleKey) add(failures, automaticChecks === "no" || automaticChecks === "false", "automatic Sparkle checks must be disabled when no public key is configured");
       if (release) {
         add(failures, !!sparkleKey, "release app must contain a configured Sparkle public key");

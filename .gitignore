@@ -64,6 +64,7 @@ fastlane/test_output
 # Microgravity local builds, test evidence, and credentials
 /node_modules/
 /DerivedData/
+/test-results/
 /build/
 /dist/
 /.release/

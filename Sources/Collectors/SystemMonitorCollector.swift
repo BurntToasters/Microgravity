@@ -201,16 +201,11 @@ public actor SystemMonitorCollector: MonitoringCollecting {
                                                                       hasProvider: advancedCollector != nil)
             }
             if isHealthyNetworkStream, let zeroInterval = advanced.idleZeroInterval {
-                let zeroReading = MetricReading(value: 0, unit: .bytesPerSecond, timestamp: zeroInterval.end,
-                                                measurementInterval: zeroInterval)
-                if values[.processNetwork] == nil {
-                    values[.processNetwork] = zeroReading
-                }
-                if values[.processNetworkReceive] == nil {
-                    values[.processNetworkReceive] = zeroReading
-                }
-                if values[.processNetworkTransmit] == nil {
-                    values[.processNetworkTransmit] = zeroReading
+                let idleReading = Self.idleNetworkReading(for: process.id, interval: zeroInterval,
+                                                          timestamp: timestamp)
+                for kind in [MetricKind.processNetwork, .processNetworkReceive, .processNetworkTransmit]
+                where values[kind] == nil {
+                    values[kind] = idleReading
                 }
             } else {
                 if values[.processNetwork] == nil {
@@ -1267,6 +1262,25 @@ public actor SystemMonitorCollector: MonitoringCollecting {
         }
         return MetricReading(unavailable: unit, timestamp: timestamp,
                              reason: hasProvider ? .notCollected : .unsupported)
+    }
+
+    /// The current process snapshot proves it remained alive through collection; its start must predate the interval.
+    nonisolated static func processLifetimeCoversNetworkInterval(_ identity: ProcessIdentity,
+                                                                 interval: DateInterval) -> Bool {
+        guard interval.duration > 0, interval.duration.isFinite else { return false }
+        let startedAt = Date(timeIntervalSince1970: Double(identity.startTime.secondsSinceEpoch)
+                             + Double(identity.startTime.microseconds) / 1_000_000)
+        return startedAt <= interval.start
+    }
+
+    nonisolated static func idleNetworkReading(for identity: ProcessIdentity, interval: DateInterval,
+                                               timestamp: Date) -> MetricReading {
+        guard processLifetimeCoversNetworkInterval(identity, interval: interval) else {
+            return MetricReading(unavailable: .bytesPerSecond, timestamp: timestamp, reason: .notCollected,
+                                 detail: "Process began after the network measurement interval.")
+        }
+        return MetricReading(value: 0, unit: .bytesPerSecond, timestamp: interval.end,
+                             measurementInterval: interval)
     }
 
     private static func fixedCString<T>(_ value: T) -> String {

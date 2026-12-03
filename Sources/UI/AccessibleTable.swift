@@ -130,6 +130,8 @@ final class AccessibleTableModel: NSObject, NSTableViewDataSource, NSTableViewDe
         symbolName: "tray", title: String(localized: "Nothing to show"), caption: nil
     )
     var onSelectionChanged: ((String?) -> Void)?
+    /// Fires only when a user changes column visibility from the header menu.
+    var onUserColumnVisibilityChanged: ((String, Bool) -> Void)?
 
     /// - Parameters:
     ///   - autosaveName: When set, column widths, order and visibility persist under this name.
@@ -277,7 +279,9 @@ final class AccessibleTableModel: NSObject, NSTableViewDataSource, NSTableViewDe
 
     @objc private func toggleColumnFromMenu(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        setColumnHidden(key, !isColumnHidden(key))
+        let hidden = !isColumnHidden(key)
+        setColumnHidden(key, hidden)
+        onUserColumnVisibilityChanged?(key, hidden)
     }
 
     /// Applies `updated` to the table. Rows are only inserted, removed or reloaded when the table can

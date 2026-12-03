@@ -145,6 +145,7 @@ final class UsersDetailsSettingsTests: XCTestCase {
         controller.view.layoutSubtreeIfNeeded()
         let table = try XCTUnwrap(allDescendants(of: controller.view).compactMap { $0 as? NSTableView }
             .first { $0.accessibilityIdentifier() == "details.table" })
+        try XCTUnwrap(table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))).isHidden = false
 
         let rowID = "details.process.\(busy.id.pid)"
         let row = try XCTUnwrap(rowIndex(of: rowID, in: table))
@@ -185,6 +186,112 @@ final class UsersDetailsSettingsTests: XCTestCase {
         XCTAssertEqual(namesInOrder, ["Alpha", "Zed", "Sample"], "CPU sorts by numeric value, not text")
         XCTAssertEqual(cpuTextsInOrder, [UIFormat.metric(alpha.cpuPercent), UIFormat.metric(zed.cpuPercent),
                                          UIFormat.metric(busy.cpuPercent)])
+    }
+
+    func testDetailsUserColumnChoiceSurvivesCapabilityTransitionsAndRestart() throws {
+        let suite = "DetailsColumnPreferences-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let process = makeDetailsProcess(pid: 4242, name: "Sample", cpu: 33)
+        let controller = DetailsViewController(autosaveName: nil, columnPreferencesDefaults: defaults)
+        _ = controller.view
+        let table = try XCTUnwrap(allDescendants(of: controller.view).compactMap { $0 as? NSTableView }
+            .first { $0.accessibilityIdentifier() == "details.table" })
+
+        controller.update(snapshot: makeDetailsSnapshot(processes: [process], capabilities: [
+            .processNetwork: MetricAvailability(available: false, reason: .unsupported)
+        ]))
+        let network = try XCTUnwrap(table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("network")))
+        XCTAssertTrue(network.isHidden, "unavailable columns start hidden without a user choice")
+
+        try toggleColumn("network", in: table)
+        XCTAssertFalse(network.isHidden)
+        controller.update(snapshot: makeDetailsSnapshot(processes: [process], capabilities: [
+            .processNetwork: MetricAvailability(available: true)
+        ]))
+        XCTAssertFalse(network.isHidden, "an explicit visible choice must survive becoming available")
+        controller.update(snapshot: makeDetailsSnapshot(processes: [process], capabilities: [
+            .processNetwork: MetricAvailability(available: false, reason: .unsupported)
+        ]))
+        XCTAssertFalse(network.isHidden, "temporary unavailability must not override an explicit visible choice")
+
+        try toggleColumn("network", in: table)
+        XCTAssertTrue(network.isHidden)
+        controller.update(snapshot: makeDetailsSnapshot(processes: [process], capabilities: [
+            .processNetwork: MetricAvailability(available: true)
+        ]))
+        XCTAssertTrue(network.isHidden, "an explicit hidden choice must survive becoming available")
+
+        let reopened = DetailsViewController(autosaveName: nil, columnPreferencesDefaults: defaults)
+        _ = reopened.view
+        let reopenedTable = try XCTUnwrap(allDescendants(of: reopened.view).compactMap { $0 as? NSTableView }
+            .first { $0.accessibilityIdentifier() == "details.table" })
+        reopened.update(snapshot: makeDetailsSnapshot(processes: [process], capabilities: [
+            .processNetwork: MetricAvailability(available: true)
+        ]))
+        XCTAssertTrue(try XCTUnwrap(reopenedTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("network"))).isHidden,
+                      "the explicit choice must survive rebuilding the Details page")
+    }
+
+    func testDetailsDefaultColumnsFitMinimumWindowAndKeepPathOptIn() throws {
+        let controller = MainWindowController(dependencies: makeAppDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        window.setContentSize(MainWindowController.minimumContentSize)
+        controller.root.select(.details)
+        try XCTUnwrap(window.contentView).layoutSubtreeIfNeeded()
+
+        let table = try XCTUnwrap(allDescendants(of: try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }
+            .first { $0.accessibilityIdentifier() == "details.table" })
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        let shownWidth = table.tableColumns.filter { !$0.isHidden }.reduce(CGFloat(0)) { $0 + $1.width }
+        XCTAssertLessThanOrEqual(shownWidth, scroll.contentView.bounds.width,
+                                 "default Details columns should fit at the minimum window width")
+        let path = try XCTUnwrap(table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path")))
+        XCTAssertTrue(path.isHidden,
+                      "the long executable path remains available through the column menu")
+        try toggleColumn("path", in: table)
+        XCTAssertFalse(path.isHidden, "the header menu must make optional columns available")
+
+        for page in [DashboardPage.history, .users] {
+            controller.root.select(page)
+            try XCTUnwrap(window.contentView).layoutSubtreeIfNeeded()
+            let pageTable = try XCTUnwrap(allDescendants(of: try XCTUnwrap(window.contentView))
+                .compactMap { $0 as? NSTableView }.first)
+            let pageScroll = try XCTUnwrap(pageTable.enclosingScrollView)
+            let pageWidth = pageTable.tableColumns.filter { !$0.isHidden }.reduce(CGFloat(0)) { $0 + $1.width }
+            XCTAssertLessThanOrEqual(pageWidth, pageScroll.contentView.bounds.width,
+                                     "\(page) default columns should fit at the minimum window width")
+        }
+    }
+
+    func testUsersPageDescribesReportedTerminalSessionsAndProcessOwners() throws {
+        let user = UserSessionSnapshot(uid: 501, shortName: "alice", isCurrentUser: false, loginSessions: [])
+        let controller = UsersViewController()
+        let table = try makeUsersTable(controller)
+        controller.update(snapshot: makeDetailsSnapshot(processes: [], users: [user], capabilities: [
+            .processes: MetricAvailability(available: true),
+            .userSessions: MetricAvailability(available: true)
+        ]))
+
+        let subtitle = try XCTUnwrap(allDescendants(of: controller.view).compactMap { $0 as? NSTextField }
+            .first { $0.accessibilityIdentifier() == "users.session-coverage" })
+        XCTAssertFalse(subtitle.isHidden)
+        XCTAssertTrue(subtitle.stringValue.localizedCaseInsensitiveContains("terminal login sessions"))
+        XCTAssertTrue(subtitle.stringValue.contains("GUI sessions may be incomplete"))
+        XCTAssertEqual(table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("sessions"))?.title, "Terminal Sessions")
+        XCTAssertEqual(try XCTUnwrap(cellLabel(in: table, row: 0, key: "sessions")).stringValue,
+                       "No terminal sessions reported")
+        XCTAssertTrue(bannerView(identifier: "users.discovery-state", in: controller.view)?.textField.stringValue
+            .contains("GUI and Fast User Switching sessions may be incomplete") == true,
+                      "session coverage caveat must remain visible beside the totals")
+    }
+
+    private func toggleColumn(_ key: String, in table: NSTableView) throws {
+        let menu = try XCTUnwrap(table.headerView?.menu)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        let item = try XCTUnwrap(menu.items.first { ($0.representedObject as? String) == key })
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
     }
 
     /// The row whose first-column label carries `rowID.name`.

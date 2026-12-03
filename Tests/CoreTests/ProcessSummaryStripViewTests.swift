@@ -37,6 +37,20 @@ final class ProcessSummaryStripViewTests: XCTestCase {
         }
     }
 
+    func testMetricShortcutsHaveARealButtonFrameAndKeyboardShortcut() throws {
+        let strip = ProcessSummaryStripView(frame: NSRect(x: 0, y: 0, width: 640, height: 46))
+        strip.update(snapshot: nil)
+        strip.layoutSubtreeIfNeeded()
+
+        for (index, metric) in [PerformanceMetric.cpu, .memory, .disk, .network].enumerated() {
+            let button = try XCTUnwrap(descendant(withIdentifier: "processes.summary.\(metric.rawValue)", in: strip) as? NSButton)
+            XCTAssertGreaterThan(button.frame.height, 0, "\(metric.rawValue) must have a hittable vertical extent")
+            XCTAssertEqual(button.accessibilityLabel(), "\(metric.title): —")
+            XCTAssertEqual(button.keyEquivalent, String(index + 1))
+            XCTAssertEqual(button.keyEquivalentModifierMask, [.command, .option])
+        }
+    }
+
     func testNonFiniteRatesShowMissingPresentationWithoutTrapping() throws {
         for bad in [Double.nan, .infinity, -.infinity] {
             let strip = ProcessSummaryStripView(frame: .zero)

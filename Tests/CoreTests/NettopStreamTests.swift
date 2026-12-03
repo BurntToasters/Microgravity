@@ -207,8 +207,19 @@ final class NettopStreamTests: XCTestCase {
         XCTAssertEqual(frames.count, 2)
         XCTAssertFalse(frames[1].isBaseline)
         XCTAssertNil(frames[1].entries[99], "duplicate PID in the same frame must be discarded")
+        XCTAssertEqual(frames[1].ambiguousPIDs, [99])
         XCTAssertEqual(frames[1].entries[101]?.bytesIn, 50)
         XCTAssertEqual(frames[1].entries[101]?.bytesOut, 60)
+    }
+
+    func testFrameSelectionDropsStaleAndClockSkewedUnseenFrames() {
+        let now = Date(timeIntervalSince1970: 1_800_000_500)
+        let stale = frame(sequence: 1, at: now.addingTimeInterval(-60))
+        let future = frame(sequence: 2, at: now.addingTimeInterval(2))
+        let fresh = frame(sequence: 3, at: now)
+
+        XCTAssertEqual(NettopStreamService.selectFrames(from: [stale, future], since: 0, now: now), [])
+        XCTAssertEqual(NettopStreamService.selectFrames(from: [stale, fresh], since: 0, now: now), [fresh])
     }
 
     func testCollectorFillsAbsentLiveProcessesWithZeroOnlyWhenIdleZeroIntervalIsPresent() async throws {
@@ -277,4 +288,10 @@ final class NettopStreamTests: XCTestCase {
         XCTAssertFalse(frames[1].isBaseline)
         XCTAssertEqual(frames[1].entries[120]?.bytesIn, 256)
     }
+}
+
+private func frame(sequence: UInt64, at timestamp: Date) -> NettopDeltaFrame {
+    NettopDeltaFrame(sequence: sequence, capturedAt: timestamp,
+                     interval: DateInterval(start: timestamp.addingTimeInterval(-1), end: timestamp),
+                     isBaseline: false, entries: [:])
 }

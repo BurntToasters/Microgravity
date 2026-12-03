@@ -14,6 +14,17 @@ struct NettopDeltaFrame: Equatable, Sendable {
     let interval: DateInterval?
     let isBaseline: Bool
     let entries: [Int32: NettopDeltaEntry]
+    let ambiguousPIDs: Set<Int32>
+
+    init(sequence: UInt64, capturedAt: Date, interval: DateInterval?, isBaseline: Bool,
+         entries: [Int32: NettopDeltaEntry], ambiguousPIDs: Set<Int32> = []) {
+        self.sequence = sequence
+        self.capturedAt = capturedAt
+        self.interval = interval
+        self.isBaseline = isBaseline
+        self.entries = entries
+        self.ambiguousPIDs = ambiguousPIDs
+    }
 }
 
 enum NettopStreamHealth: String, Codable, Equatable, Sendable {
@@ -28,7 +39,19 @@ struct NettopStreamSnapshot: Equatable, Sendable {
     let interval: DateInterval?
     let latestSequence: UInt64
     let totalsByPID: [Int32: NettopDeltaEntry]
+    let ambiguousPIDs: Set<Int32>
     let error: String?
+
+    init(health: NettopStreamHealth, capturedAt: Date, interval: DateInterval?, latestSequence: UInt64,
+         totalsByPID: [Int32: NettopDeltaEntry], ambiguousPIDs: Set<Int32> = [], error: String?) {
+        self.health = health
+        self.capturedAt = capturedAt
+        self.interval = interval
+        self.latestSequence = latestSequence
+        self.totalsByPID = totalsByPID
+        self.ambiguousPIDs = ambiguousPIDs
+        self.error = error
+    }
 }
 
 /// Stateful incremental line parser for streaming `nettop -n -P -x -t external -d -L 0 -s 1 -J bytes_in,bytes_out` output.
@@ -144,7 +167,8 @@ struct NettopDeltaFrameParser: Sendable {
         lastFrameDate = timestamp
         sequence &+= 1
         return NettopDeltaFrame(sequence: sequence, capturedAt: timestamp, interval: interval,
-                                isBaseline: isBaseline, entries: currentEntries)
+                                isBaseline: isBaseline, entries: currentEntries,
+                                ambiguousPIDs: currentAmbiguousPIDs)
     }
 
     /// Convenience helper for synchronously parsing a multi-frame capture in tests.
@@ -206,6 +230,7 @@ final class NettopStreamService: @unchecked Sendable {
     private var lastError: String?
     private var lastSpawnFailureAt: Date?
     private static let spawnRetryInterval: TimeInterval = 5.0
+    private static let maximumClockSkew: TimeInterval = 1.0
     private static let scriptPath = "/usr/bin/script"
 
     init(command: SamplingRunner.Command = NettopStreamService.nettopCommand,
@@ -236,23 +261,8 @@ final class NettopStreamService: @unchecked Sendable {
         let running = isRunning
         let started = startedAt
 
-        let selected: [NettopDeltaFrame]
-        if let sequence {
-            let unseen = deltaFrames.filter { $0.sequence > sequence }
-            if !unseen.isEmpty {
-                selected = unseen
-            } else if let latest = deltaFrames.last,
-                      now.timeIntervalSince(latest.capturedAt) <= staleTimeoutSeconds {
-                selected = [latest]
-            } else {
-                selected = []
-            }
-        } else if let latest = deltaFrames.last,
-                  now.timeIntervalSince(latest.capturedAt) <= staleTimeoutSeconds {
-            selected = [latest]
-        } else {
-            selected = []
-        }
+        let selected = Self.selectFrames(from: deltaFrames, since: sequence, now: now,
+                                         staleTimeoutSeconds: staleTimeoutSeconds)
         lock.unlock()
 
         if !selected.isEmpty {
@@ -262,6 +272,7 @@ final class NettopStreamService: @unchecked Sendable {
                                         interval: combined.interval,
                                         latestSequence: selected.last?.sequence ?? latestSequence,
                                         totalsByPID: combined.entries,
+                                        ambiguousPIDs: combined.ambiguousPIDs,
                                         error: nil)
         }
 
@@ -279,6 +290,20 @@ final class NettopStreamService: @unchecked Sendable {
         return NettopStreamSnapshot(health: .unavailable, capturedAt: now, interval: nil,
                                     latestSequence: latestSequence, totalsByPID: [:],
                                     error: activeError ?? "streamUnavailable")
+    }
+
+    static func selectFrames(from frames: [NettopDeltaFrame], since sequence: UInt64?, now: Date,
+                             staleTimeoutSeconds: TimeInterval = 5.0) -> [NettopDeltaFrame] {
+        let recent = frames.filter { frame in
+            guard !frame.isBaseline else { return false }
+            let age = now.timeIntervalSince(frame.capturedAt)
+            return age.isFinite && age <= staleTimeoutSeconds && age >= -maximumClockSkew
+        }
+        if let sequence {
+            let unseen = recent.filter { $0.sequence > sequence }
+            if !unseen.isEmpty { return unseen }
+        }
+        return recent.last.map { [$0] } ?? []
     }
 
     func stop() {
@@ -501,13 +526,16 @@ final class NettopStreamService: @unchecked Sendable {
         }
     }
 
-    private static func combine(frames: [NettopDeltaFrame]) -> (interval: DateInterval?, entries: [Int32: NettopDeltaEntry]) {
-        guard let first = frames.first else { return (nil, [:]) }
+    private static func combine(frames: [NettopDeltaFrame])
+        -> (interval: DateInterval?, entries: [Int32: NettopDeltaEntry], ambiguousPIDs: Set<Int32>) {
+        guard let first = frames.first else { return (nil, [:], []) }
         if frames.count == 1 {
-            return (first.interval, first.entries)
+            return (first.interval, first.entries, first.ambiguousPIDs)
         }
         var totals: [Int32: NettopDeltaEntry] = [:]
+        var ambiguousPIDs = Set<Int32>()
         for frame in frames {
+            ambiguousPIDs.formUnion(frame.ambiguousPIDs)
             for (pid, entry) in frame.entries {
                 if let existing = totals[pid] {
                     totals[pid] = NettopDeltaEntry(
@@ -529,7 +557,7 @@ final class NettopStreamService: @unchecked Sendable {
         } else {
             interval = frames.last?.interval
         }
-        return (interval, totals)
+        return (interval, totals, ambiguousPIDs)
     }
 
     private struct OutputChannel {

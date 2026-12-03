@@ -32,6 +32,10 @@
 	<true/>
 	<key>SUPublicEDKey</key>
 	<string>$(SPARKLE_PUBLIC_KEY)</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 	<key>SUEnableAutomaticChecks</key>
 	<string>$(SPARKLE_ENABLE_AUTOMATIC_CHECKS)</string>
 	<key>SUEnableSystemProfiling</key>

@@ -36,8 +36,8 @@ jobs:
         env:
           MICROGRAVITY_SKIP_EMBED_SIGNING: "1"
         run: |
-          rm -rf DerivedData/TestResults/Microgravity-Core.xcresult
-          mkdir -p DerivedData/TestResults
+          rm -rf test-results/ci/Microgravity-Core.xcresult
+          mkdir -p test-results/ci
           xcodebuild \
             -project Microgravity.xcodeproj \
             -scheme Test \
@@ -47,10 +47,48 @@ jobs:
             -packageCachePath "$PWD/DerivedData/PackageCache" \
             -destination 'platform=macOS,arch=arm64' \
             -parallel-testing-enabled NO \
-            -resultBundlePath "$PWD/DerivedData/TestResults/Microgravity-Core.xcresult" \
+            -resultBundlePath "$PWD/test-results/ci/Microgravity-Core.xcresult" \
             -only-testing:MicrogravityCoreTests \
             test \
             CODE_SIGNING_ALLOWED=NO \
             SPARKLE_ENABLE_AUTOMATIC_CHECKS=NO
+      - name: Run native UI XCTest with ad-hoc signing
+        env:
+          MICROGRAVITY_SKIP_EMBED_SIGNING: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p test-results/ci
+          args=(
+            -project Microgravity.xcodeproj
+            -scheme Test
+            -configuration Debug
+            -derivedDataPath "$PWD/DerivedData/UITests"
+            -clonedSourcePackagesDirPath "$PWD/DerivedData/SourcePackages"
+            -packageCachePath "$PWD/DerivedData/PackageCache"
+            -disableAutomaticPackageResolution
+            -skipPackageUpdates
+            -destination 'platform=macOS,arch=arm64'
+            -parallel-testing-enabled NO
+            -jobs 4
+            -only-testing:MicrogravityUITests
+            CODE_SIGNING_ALLOWED=YES
+            CODE_SIGN_IDENTITY=-
+            DEVELOPMENT_TEAM=
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            SPARKLE_ENABLE_AUTOMATIC_CHECKS=NO
+          )
+          xcodebuild "${args[@]}" build-for-testing
+          codesign --verify --deep --strict "$PWD/DerivedData/UITests/Build/Products/Debug/MicrogravityUITests-Runner.app"
+          xcodebuild "${args[@]}" \
+            -resultBundlePath "$PWD/test-results/ci/Microgravity-UI.xcresult" \
+            test-without-building
       - run: npm run build:debug
       - run: npm run build:release-smoke
+      - name: Upload native test results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: microgravity-native-test-results
+          path: test-results/ci
+          if-no-files-found: ignore
+          retention-days: 14

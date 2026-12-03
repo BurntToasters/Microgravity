@@ -67,8 +67,8 @@ final class PerformanceViewController: NSViewController, SnapshotUpdating, PageT
         view = page
 
         let header = UIComponents.header(title: String(localized: "Performance"),
-                                         subtitle: String(localized: "Live resource use. Hover a graph to read a sample."))
-        header.toolTip = String(localized: "Live resource use. Gaps mark paused or missed samples; unavailable metrics are never drawn as zero.")
+                                         subtitle: String(localized: "Live resource use. Hover or focus a graph to inspect samples."))
+        header.toolTip = String(localized: "Live resource use. Use the arrow keys to inspect graph samples. Gaps mark paused or missed samples; unavailable metrics are never drawn as zero.")
         rail.translatesAutoresizingMaskIntoConstraints = false
         rail.onSelect = { [weak self] metric in self?.selectMetric(metric) }
         detail.onWindowChange = { [weak self] window in

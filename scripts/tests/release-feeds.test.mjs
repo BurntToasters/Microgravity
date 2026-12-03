@@ -75,6 +75,14 @@ function materializeRelease(t, assets) {
   return directory;
 }
 
+function refreshChecksums(info, directory, signing) {
+  const plan = releaseAssetPlan(info);
+  const checksumFile = path.join(directory, "SHA256SUMS");
+  const contents = plan.checksummedNames.map((name) => `${sha256File(path.join(directory, name))}  ${name}`).join("\n");
+  fs.writeFileSync(checksumFile, `${contents}\n`);
+  signing.signGpgFile(checksumFile);
+}
+
 function mockGithub() {
   const releases = new Map();
   const uploads = [];
@@ -214,6 +222,18 @@ test("stable fallback feed is required, signed, and rejected when malformed", (t
   fs.writeFileSync(fallback, "<rss><channel><item></item></channel></rss>\n");
   fixture.signing.signGpgFile(fallback);
   assert.throws(() => verifyReleaseAssets(info, fixture.directory, fixture.signing), /appcast-beta\.xml is malformed/);
+});
+
+test("release validation rejects an archive whose Sparkle signature no longer matches", (t) => {
+  const info = { version: "1.2.3-beta.1", buildNumber: 124, channel: "beta", tag: "v1.2.3-beta.1" };
+  const fixture = prepareFixture(t, info);
+
+  fs.appendFileSync(fixture.zip, "tampered archive bytes\n");
+  fixture.signing.signGpgFile(fixture.zip);
+  refreshChecksums(info, fixture.directory, fixture.signing);
+
+  assert.throws(() => verifyReleaseAssets(info, fixture.directory, fixture.signing),
+    /Sparkle archive signature must match Microgravity-1\.2\.3-beta\.1\.zip/);
 });
 
 test("beta mirror upload runs before draft=false, so a failed upload leaves the beta resumable", (t) => {

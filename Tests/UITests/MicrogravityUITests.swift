@@ -52,6 +52,39 @@ final class MicrogravityUITests: XCTestCase {
         attachScreenshot(app, named: "Processes")
     }
 
+    func testProcessesSummaryShortcutsNavigateByPointerAndKeyboardAtBothWindowSizes() {
+        let sizes: [(name: String, arguments: [String])] = [
+            ("default", []),
+            ("minimum", ["--ui-test-window-content-size=960x600"])
+        ]
+        let destinations: [(metric: String, graph: String, key: String)] = [
+            ("cpu", "performance.graph.cpu-total", "1"),
+            ("memory", "performance.graph.memory", "2"),
+            ("disk", "performance.graph.disk", "3"),
+            ("network", "performance.graph.network", "4")
+        ]
+
+        for size in sizes {
+            let app = launchFixture(arguments: size.arguments)
+            for destination in destinations {
+                let shortcut = element("processes.summary.\(destination.metric)", in: app)
+                XCTAssertTrue(shortcut.waitForExistence(timeout: 3), "missing \(destination.metric) shortcut at \(size.name)")
+                XCTAssertTrue(shortcut.isHittable, "\(destination.metric) shortcut must be hittable at \(size.name)")
+                shortcut.click()
+                XCTAssertTrue(element(destination.graph, in: app).waitForExistence(timeout: 3),
+                              "pointer activation must select \(destination.metric) at \(size.name)")
+
+                element("navigation.item.processes", in: app).click()
+                XCTAssertTrue(shortcut.waitForExistence(timeout: 3))
+                app.typeKey(destination.key, modifierFlags: [.command, .option])
+                XCTAssertTrue(element(destination.graph, in: app).waitForExistence(timeout: 3),
+                              "keyboard activation must select \(destination.metric) at \(size.name)")
+                element("navigation.item.processes", in: app).click()
+            }
+            XCTAssertTrue(quitGracefully(app), "Fixture must quit before the next size launches.")
+        }
+    }
+
     func testDuplicateGroupTitlesExpandTheClickedGroup() {
         let app = launchFixture(arguments: ["--ui-test-duplicate-groups"])
         let firstGroup = row("process.group.fixture-editor.pid-410-start-1700000001-10000", in: "process.table", app: app)
@@ -375,6 +408,8 @@ final class MicrogravityUITests: XCTestCase {
         element("navigation.item.services", in: app).click()
         XCTAssertTrue(element("services.discovery-state", in: app).waitForExistence(timeout: 3))
         XCTAssertTrue(element("services.item.fixture-service.name", in: app).exists)
+        XCTAssertEqual(app.staticTexts["services.item.fixture-service.state"].value as? String, "Matching process found",
+                       "an executable-path match must not be presented as proof the job is running")
         XCTAssertFalse(element("services.action.stop.fixture-service", in: app).exists)
         attachScreenshot(app, named: "Services")
     }
@@ -384,6 +419,9 @@ final class MicrogravityUITests: XCTestCase {
 
         element("navigation.item.users", in: app).click()
         XCTAssertTrue(element("users.table", in: app).waitForExistence(timeout: 3))
+        XCTAssertTrue((app.staticTexts["users.session-coverage"].value as? String)?.contains("GUI sessions may be incomplete") == true)
+        XCTAssertTrue(app.staticTexts["users.discovery-state"].label
+            .contains("GUI and Fast User Switching sessions may be incomplete"))
         XCTAssertTrue(row("users.row.fixture-user", in: "users.table", column: "user", app: app).exists)
         XCTAssertEqual(app.staticTexts["users.row.fixture-user.user"].label, "fixture-user")
         XCTAssertEqual(app.staticTexts["users.row.fixture-user.user.badge"].label, "You")
@@ -401,7 +439,8 @@ final class MicrogravityUITests: XCTestCase {
         XCTAssertTrue(element("details.process.410.name", in: app).exists)
         XCTAssertTrue(app.staticTexts["details.process.410.owner"].exists)
         XCTAssertTrue(app.staticTexts["details.process.410.parent"].exists)
-        XCTAssertTrue(app.staticTexts["details.process.410.path"].exists)
+        XCTAssertFalse(app.staticTexts["details.process.410.path"].exists,
+                       "the long executable path stays out of the first-use column layout")
         XCTAssertTrue(app.staticTexts["details.process.410.disk"].exists)
         XCTAssertTrue(app.staticTexts["details.process.410.memory"].exists)
         // The Network column is hidden while its capability is unavailable; the banner keeps the explicit reason.
@@ -602,6 +641,36 @@ final class MicrogravityUITests: XCTestCase {
         energyRow.click()
         XCTAssertTrue(element("performance.energy.source", in: app).waitForExistence(timeout: 3))
         XCTAssertTrue(element("performance.energy.thermal", in: app).exists)
+    }
+
+    func testPerformanceGraphCanBeInspectedWithKeyboard() {
+        let app = launchFixture()
+        element("navigation.item.performance", in: app).click()
+        let graph = element("performance.graph.cpu-total", in: app)
+        XCTAssertTrue(graph.waitForExistence(timeout: 5))
+        XCTAssertTrue(graph.isHittable)
+        XCTAssertTrue((graph.value as? String)?.contains("arrow keys") == true,
+                      "the graph's accessible value must explain keyboard inspection")
+        graph.click()
+        // The center of the one-minute plot can land on the oldest fixture sample.
+        app.typeKey(.end, modifierFlags: [])
+        let firstSample = graph.value as? String ?? ""
+        XCTAssertTrue(firstSample.contains("CPU"), "keyboard inspection exposes the selected sample to accessibility")
+        app.typeKey(.leftArrow, modifierFlags: [])
+        let previousSample = graph.value as? String ?? ""
+        XCTAssertNotEqual(previousSample, firstSample, "Left Arrow must move to the previous retained sample")
+    }
+
+    func testSettingsShowsSamplingControlsInFirstViewportAtMinimumSize() {
+        let app = launchFixture(arguments: ["--ui-test-window-content-size=960x600"])
+        element("navigation.item.settings", in: app).click()
+
+        let interval = app.popUpButtons.matching(identifier: "settings.refresh").firstMatch
+        let sampling = element("settings.sampling.pause", in: app)
+        XCTAssertTrue(interval.waitForExistence(timeout: 3))
+        XCTAssertTrue(sampling.waitForExistence(timeout: 3))
+        XCTAssertTrue(interval.isHittable, "refresh interval belongs in the first Settings viewport")
+        XCTAssertTrue(sampling.isHittable, "pause/resume belongs in the first Settings viewport")
     }
 
     private func launchFixture(arguments: [String] = []) -> XCUIApplication {

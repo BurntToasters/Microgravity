@@ -101,6 +101,20 @@ final class EnergyRateTrackerTests: XCTestCase {
         assertWatts(values, [nil, 10, 10, 10])
     }
 
+    func testIrregularSlowCounterCadenceDividesEachDeltaByItsMatchedGap() {
+        var tracker = EnergyRateTracker()
+        let values = [
+            tracker.update(10, interval: tick(0, 1)),
+            tracker.update(0, interval: tick(1, 2)),
+            tracker.update(20, interval: tick(2, 3)),
+            tracker.update(0, interval: tick(3, 4)),
+            tracker.update(0, interval: tick(4, 6)),
+            tracker.update(40, interval: tick(6, 7)),
+        ]
+
+        assertWatts(values, [nil, nil, 10, 10, 10, 10])
+    }
+
     func testRoleForChannelNames() {
         XCTAssertEqual(EnergyChannelRole.role(forChannelName: "CPU Energy"), .cpu)
         XCTAssertEqual(EnergyChannelRole.role(forChannelName: "GPU Energy"), .gpu)

@@ -167,6 +167,20 @@ final class IntegrationSecurityTests: XCTestCase {
         XCTAssertFalse(signalled)
     }
 
+    func testUnavailableConsentNeverSignals() throws {
+        let (reference, form) = try makeAuthorization()
+        defer { AuthorizationFree(reference, []) }
+        let valid = HelperTarget(pid: 42, seconds: 10, microseconds: 3, owner: 501, protected: false)
+        let data = try payload(HelperTargetIdentity(pid: 42, seconds: 10, microseconds: 3))
+        var signalled = false
+        let result = TerminationService.perform(data, authorization: form, clientPID: 50,
+            lookup: { _ in valid },
+            authorize: { _, _ in .unavailable },
+            send: { _, _ in signalled = true; return 0 })
+        XCTAssertEqual(result, "authorizationUnavailable")
+        XCTAssertFalse(signalled)
+    }
+
     func testTargetChangedOrExitedDuringApprovalIsRejected() throws {
         let valid = HelperTarget(pid: 42, seconds: 10, microseconds: 3, owner: 501, protected: false)
         let reused = HelperTarget(pid: 42, seconds: 11, microseconds: 3, owner: 501, protected: false)
@@ -236,16 +250,28 @@ final class IntegrationSecurityTests: XCTestCase {
         withoutAllowRoot.removeValue(forKey: "allow-root")
         XCTAssertTrue(TerminationService.ruleMatches(withoutAllowRoot), "absent allow-root defaults to false")
         for (key, value) in [("allow-root", true as Any), ("shared", true), ("timeout", 300), ("group", "staff"),
-                             ("class", "allow"), ("authenticate-user", false)] {
+                             ("class", "allow"), ("authenticate-user", false), ("session-owner", true)] {
             var weakened = TerminationService.terminationRule
             weakened[key] = value
             XCTAssertFalse(TerminationService.ruleMatches(weakened), "\(key) = \(value) must not match")
         }
-        for key in ["shared", "timeout"] {
+        for key in ["shared", "timeout", "session-owner"] {
             var missing = TerminationService.terminationRule
             missing.removeValue(forKey: key)
             XCTAssertFalse(TerminationService.ruleMatches(missing), "absent \(key) must not match")
         }
+    }
+
+    func testInstalledRuleStatusDistinguishesHealthyMissingAndUnsafePolicy() {
+        XCTAssertEqual(TerminationService.classifyInstalledRule(status: errAuthorizationSuccess,
+                                                                rule: TerminationService.terminationRule), .matching)
+        XCTAssertEqual(TerminationService.classifyInstalledRule(status: errAuthorizationDenied, rule: nil), .missing)
+        XCTAssertEqual(TerminationService.classifyInstalledRule(status: errAuthorizationSuccess, rule: nil), .missing)
+        var unsafe = TerminationService.terminationRule
+        unsafe["session-owner"] = true
+        XCTAssertEqual(TerminationService.classifyInstalledRule(status: errAuthorizationSuccess, rule: unsafe), .mismatched)
+        XCTAssertEqual(TerminationService.classifyInstalledRule(status: errAuthorizationInternal, rule: nil),
+                       .unavailable(errAuthorizationInternal))
     }
 
     func testApprovalTextNamesTheProcessTheHelperLookedUp() throws {
@@ -287,6 +313,22 @@ final class IntegrationSecurityTests: XCTestCase {
     }
 
     func testTerminationRightIsNotGrantedWithoutInteraction() throws {
+        // This is a read-only effective-policy check. A missing rule is skipped
+        // explicitly because a missing authorization definition can otherwise
+        // make an unregistered right appear to require no consent at all.
+        switch TerminationService.installedRuleStatus() {
+        case .matching:
+            break
+        case .missing:
+            throw XCTSkip("installed termination authorization policy is missing; no consent-policy result is available")
+        case .mismatched:
+            XCTFail("installed termination authorization policy does not match the required consent settings")
+            return
+        case .unavailable(let status):
+            XCTFail("could not read installed termination authorization policy (OSStatus \(status))")
+            return
+        }
+
         // Flags without interactionAllowed: authd may not show UI, and nothing is written to the database.
         let (reference, _) = try makeAuthorization()
         defer { AuthorizationFree(reference, []) }

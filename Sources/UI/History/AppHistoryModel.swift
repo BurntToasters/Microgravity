@@ -24,10 +24,10 @@ enum AppHistoryColumn: String, CaseIterable {
 
     var width: CGFloat {
         switch self {
-        case .application: return 230
-        case .cpu, .diskRead, .diskWrite: return 112
-        case .networkReceive, .networkTransmit: return 128
-        case .coverage: return 160
+        case .application: return 170
+        case .cpu, .diskRead, .diskWrite: return 80
+        case .networkReceive, .networkTransmit: return 90
+        case .coverage: return 120
         }
     }
 

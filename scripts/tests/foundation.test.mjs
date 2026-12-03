@@ -104,6 +104,12 @@ test("release build numbers must advance and exactly one Sparkle signing source 
   const invocation = sparkleSigningInvocation("archive.zip", { environment: { MICROGRAVITY_SPARKLE_PRIVATE_KEY: "private-material" } });
   assert.deepEqual(invocation.args, ["--ed-key-file", "-", "archive.zip"]);
   assert.equal(invocation.input, "private-material\n");
+  const feedVerification = sparkleSigningInvocation("appcast.xml", {
+    verify: true,
+    environment: { MICROGRAVITY_SPARKLE_PRIVATE_KEY: "private-material" },
+  });
+  assert.deepEqual(feedVerification.args, ["--verify", "--ed-key-file", "-", "appcast.xml"]);
+  assert.equal(feedVerification.input, "private-material\n");
 });
 
 test("signing passphrases travel over stdin and secret environment values are stripped from generic children", () => {
@@ -158,6 +164,20 @@ test("Sparkle feed URL escapes // for xcconfig and decodes to the channel appcas
   assert.equal(stable.replaceAll("$()", ""), "https://github.com/BurntToasters/Microgravity/releases/latest/download/appcast.xml");
   assert.equal(beta.replaceAll("$()", ""), "https://github.com/BurntToasters/Microgravity/releases/latest/download/appcast-beta.xml");
   assert.equal(fs.readFileSync(path.join(root, "config/version.xcconfig"), "utf8").includes(`SPARKLE_FEED_URL = ${stable}\n`), true);
+});
+
+test("Sparkle requires a signed feed and its pre-extraction verification companion", () => {
+  const infoPlist = fs.readFileSync(path.join(root, "Info.plist"), "utf8");
+  const versionConfig = fs.readFileSync(path.join(root, "config/version.xcconfig"), "utf8");
+  const updater = fs.readFileSync(path.join(root, "vendor/Sparkle/Sources/Sparkle/SPUUpdater.m"), "utf8");
+  assert.match(infoPlist, /<key>SUPublicEDKey<\/key>\s*<string>\$\(SPARKLE_PUBLIC_KEY\)<\/string>/);
+  assert.match(infoPlist, /<key>SUFeedURL<\/key>\s*<string>\$\(SPARKLE_FEED_URL\)<\/string>/);
+  assert.match(infoPlist, /<key>SURequireSignedFeed<\/key>\s*<true\/>/);
+  assert.match(infoPlist, /<key>SUVerifyUpdateBeforeExtraction<\/key>\s*<true\/>/);
+  assert.match(versionConfig, /^SPARKLE_PUBLIC_KEY = \$\(MICROGRAVITY_SPARKLE_PUBLIC_KEY\)$/m);
+  assert.match(versionConfig, /^SPARKLE_FEED_URL = https:\/\$\(\)\/github\.com\/BurntToasters\/Microgravity\//m);
+  assert.match(updater, /if \(requiresSignedFeed\) \{[\s\S]*?if \(!verifyBeforeExtraction\)/,
+    "vendored Sparkle requires SUVerifyUpdateBeforeExtraction when SURequireSignedFeed is enabled");
 });
 
 test("appcast selects the correct channel feed and binds the version, build, size, and archive signature", () => {

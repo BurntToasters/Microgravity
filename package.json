@@ -2,8 +2,8 @@
   "name": "microgravity",
   "private": true,
   "type": "module",
-  "version": "0.3.1",
-  "buildNumber": 7,
+  "version": "0.3.2",
+  "buildNumber": 8,
   "license": "GPL-3.0-only",
   "engines": {
     "node": ">=24.13"

@@ -58,7 +58,10 @@ enum MainMenu {
             NSMenuItem(title: String(localized: "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
             NSMenuItem(title: String(localized: "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c"),
             NSMenuItem(title: String(localized: "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v"),
-            NSMenuItem(title: String(localized: "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+            NSMenuItem(title: String(localized: "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"),
+            .separator(),
+            // A window action, not performFindPanelAction:, which the field editor and tables would answer first.
+            NSMenuItem(title: String(localized: "Find"), action: #selector(MainWindowController.focusPageSearch(_:)), keyEquivalent: "f")
         ]
     }
 
@@ -93,8 +96,8 @@ enum MainMenu {
     }
 
     /// Actions target the Processes page through the responder chain, so they are disabled elsewhere.
+    /// Quit, Force Quit and Inspect also target the selected row on the Details page.
     private static func processItems() -> [NSMenuItem] {
-        let find = NSMenuItem(title: String(localized: "Find Process"), action: #selector(ProcessesViewController.focusProcessSearch(_:)), keyEquivalent: "f")
         let quit = NSMenuItem(title: String(localized: "Quit Process"), action: #selector(ProcessesViewController.quitSelectedProcess(_:)), keyEquivalent: "q")
         quit.keyEquivalentModifierMask = [.command, .option]
         // No shortcut: ⇧⌥⌘Q is the system Log Out-without-confirmation shortcut.
@@ -102,7 +105,7 @@ enum MainMenu {
         let details = NSMenuItem(title: String(localized: "Show in Details"), action: #selector(ProcessesViewController.showSelectedProcessInDetails(_:)), keyEquivalent: "i")
         let inspect = NSMenuItem(title: String(localized: "Inspect…"), action: #selector(ProcessesViewController.inspectSelectedProcess(_:)), keyEquivalent: "i")
         inspect.keyEquivalentModifierMask = [.command, .option]
-        return [find, .separator(), quit, forceQuit, .separator(), inspect, details]
+        return [quit, forceQuit, .separator(), inspect, details]
     }
 
     private static func submenuItem(title: String, items: [NSMenuItem]) -> NSMenuItem {

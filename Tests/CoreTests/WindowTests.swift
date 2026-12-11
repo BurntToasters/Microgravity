@@ -235,7 +235,6 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === sidebarOutline)
 
         let processActions: [Selector] = [
-            #selector(ProcessesViewController.focusProcessSearch(_:)),
             #selector(ProcessesViewController.quitSelectedProcess(_:)),
             #selector(ProcessesViewController.forceQuitSelectedProcess(_:)),
             #selector(ProcessesViewController.showSelectedProcessInDetails(_:)),
@@ -253,6 +252,180 @@ final class WindowTests: XCTestCase {
         settle(window)
         XCTAssertNil(actionTarget(#selector(ProcessesViewController.quitSelectedProcess(_:)), from: window),
                      "Quit Process must not be forwarded while another page is shown")
+    }
+
+    /// Details implements only Quit, Force Quit and Inspect; Processes-only actions and every other page get nothing.
+    func testDetailsReceivesOnlyQuitForceQuitAndInspectFromTheProcessMenu() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        controller.root.select(.details)
+        settle(window)
+        let details = try XCTUnwrap(controller.root.currentPageController as? DetailsViewController)
+        let sidebarOutline = try XCTUnwrap(firstOutlineView(in: controller.root.sidebar.view))
+        XCTAssertTrue(window.makeFirstResponder(sidebarOutline))
+
+        let forwarded: [Selector] = [
+            #selector(ProcessesViewController.quitSelectedProcess(_:)),
+            #selector(ProcessesViewController.forceQuitSelectedProcess(_:)),
+            #selector(ProcessesViewController.inspectSelectedProcess(_:))
+        ]
+        for action in forwarded {
+            XCTAssertTrue(actionTarget(action, from: window) === details, "\(action) should reach Details")
+        }
+        let processesOnly: [Selector] = [
+            #selector(ProcessesViewController.showSelectedProcessInDetails(_:)),
+            #selector(ProcessesViewController.revealSelectedProcess(_:)),
+            #selector(ProcessesViewController.copySelectedPath(_:))
+        ]
+        for action in processesOnly {
+            XCTAssertFalse(details.responds(to: action), "Details must not publicly implement \(action)")
+            XCTAssertNil(actionTarget(action, from: window), "\(action) must not reach Details")
+        }
+
+        for page in DashboardPage.allCases where page != .processes && page != .details {
+            controller.root.select(page)
+            settle(window)
+            for action in forwarded + processesOnly {
+                XCTAssertNil(actionTarget(action, from: window), "\(action) must not be forwarded on \(page)")
+            }
+        }
+    }
+
+    // MARK: Find (Edit menu, ⌘F)
+
+    func testEditMenuFindOwnsCommandFAndProcessMenuNoLongerHasFindProcess() throws {
+        let menu = MainMenu.make()
+        let edit = try XCTUnwrap(menu.items.first { $0.title == "Edit" }?.submenu)
+        let find = try XCTUnwrap(edit.items.first { $0.action == #selector(MainWindowController.focusPageSearch(_:)) })
+        XCTAssertEqual(find.title, "Find")
+        XCTAssertEqual(find.keyEquivalent, "f")
+        XCTAssertEqual(find.keyEquivalentModifierMask, [.command])
+        XCTAssertNil(find.target, "Find must travel the responder chain to the window controller")
+        let selectAll = try XCTUnwrap(edit.items.firstIndex { $0.title == "Select All" })
+        XCTAssertTrue(edit.items[selectAll + 1].isSeparatorItem)
+        XCTAssertEqual(edit.items.firstIndex(of: find), selectAll + 2)
+
+        let process = try XCTUnwrap(menu.items.first { $0.title == "Process" }?.submenu)
+        XCTAssertNil(process.items.first { $0.title == "Find Process" })
+        XCTAssertFalse(process.items.first?.isSeparatorItem ?? false, "Removing Find Process must not leave a leading separator")
+
+        let commandF = allMenuItems(in: menu).filter { $0.keyEquivalent == "f" && $0.keyEquivalentModifierMask == [.command] }
+        XCTAssertEqual(commandF.count, 1, "⌘F must belong to Find alone")
+        XCTAssertTrue(commandF.first === find)
+    }
+
+    func testFindIsEnabledOnlyOnPagesWithASearchField() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        let find = try makeFindMenuItem()
+        let withSearch: Set<DashboardPage> = [.processes, .details, .history, .startup, .services, .users]
+        XCTAssertEqual(DashboardPage.allCases.count, 8, "A new page needs a Find decision")
+        for page in DashboardPage.allCases {
+            controller.root.select(page)
+            settle(window)
+            XCTAssertEqual(controller.validateUserInterfaceItem(find), withSearch.contains(page), "Find on \(page)")
+            XCTAssertEqual(searchItem(in: window) != nil, withSearch.contains(page), "search item on \(page)")
+        }
+    }
+
+    func testFindDoesNothingOnPagesWithoutASearchField() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        for page in [DashboardPage.performance, .settings] {
+            controller.root.select(page)
+            settle(window)
+            let sidebarOutline = try XCTUnwrap(firstOutlineView(in: controller.root.sidebar.view))
+            XCTAssertTrue(window.makeFirstResponder(sidebarOutline))
+            controller.focusPageSearch(nil)
+            settle(window)
+            XCTAssertTrue(window.firstResponder === sidebarOutline, "Find must not move focus on \(page)")
+        }
+    }
+
+    func testFindFocusesTheSearchFieldOnEverySearchPageFromTheSidebar() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        let sidebarOutline = try XCTUnwrap(firstOutlineView(in: controller.root.sidebar.view))
+        for page in [DashboardPage.processes, .details, .history, .startup, .services, .users] {
+            controller.root.select(page)
+            settle(window)
+            XCTAssertTrue(window.makeFirstResponder(sidebarOutline))
+            XCTAssertTrue(actionTarget(#selector(MainWindowController.focusPageSearch(_:)), from: window) === controller,
+                          "Find must reach the window controller from the sidebar on \(page)")
+            let item = try XCTUnwrap(searchItem(in: window), "\(page) search item")
+            controller.focusPageSearch(nil)
+            settle(window)
+            XCTAssertTrue(isEditing(item.searchField, in: window), "Find should focus the \(page) search field")
+        }
+    }
+
+    func testFindFocusesTheSearchFieldWhileATableHasFocus() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        for page in [DashboardPage.processes, .details] {
+            controller.root.select(page)
+            settle(window)
+            let pageView = try XCTUnwrap(controller.root.currentPageController?.view)
+            let table = try XCTUnwrap(firstTableView(in: pageView), "\(page) table")
+            XCTAssertTrue(window.makeFirstResponder(table))
+            XCTAssertTrue(actionTarget(#selector(MainWindowController.focusPageSearch(_:)), from: window) === controller,
+                          "A table must not swallow Find on \(page)")
+            controller.focusPageSearch(nil)
+            settle(window)
+            let item = try XCTUnwrap(searchItem(in: window))
+            XCTAssertTrue(isEditing(item.searchField, in: window), "Find should focus the \(page) search field")
+        }
+    }
+
+    func testFindTargetsTheCurrentPageAfterThePageChanges() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        controller.root.select(.processes)
+        settle(window)
+        let processesField = try XCTUnwrap(searchItem(in: window)).searchField
+        controller.root.select(.details)
+        settle(window)
+        let detailsItem = try XCTUnwrap(searchItem(in: window))
+        XCTAssertFalse(detailsItem.searchField === processesField)
+        XCTAssertEqual(detailsItem.searchField.accessibilityIdentifier(), "details.search")
+
+        controller.focusPageSearch(nil)
+        settle(window)
+        XCTAssertTrue(isEditing(detailsItem.searchField, in: window))
+        XCTAssertFalse(isEditing(processesField, in: window), "The detached Processes field must not be focused")
+
+        controller.root.select(.performance)
+        settle(window)
+        XCTAssertNil(searchItem(in: window), "A page without search leaves no stale search item")
+        XCTAssertFalse(controller.validateUserInterfaceItem(try makeFindMenuItem()))
+    }
+
+    func testFindExpandsACollapsedSearchItemAtMinimumWindowWidth() throws {
+        let controller = MainWindowController(dependencies: makeDependencies(), frameAutosaveName: nil)
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        controller.showWindow(nil)
+        window.setContentSize(MainWindowController.minimumContentSize)
+        for page in [DashboardPage.processes, .details, .history, .startup, .services, .users] {
+            controller.root.select(page)
+            settle(window)
+            controller.focusPageSearch(nil)
+            settle(window)
+            let item = try XCTUnwrap(searchItem(in: window))
+            XCTAssertTrue(isEditing(item.searchField, in: window), "Find should focus the \(page) field at minimum width")
+        }
     }
 
     // MARK: Shell menus and sampling controls
@@ -467,6 +640,29 @@ final class WindowTests: XCTestCase {
                 return supplied
             }
             responder = current.nextResponder
+        }
+        return nil
+    }
+
+    private func makeFindMenuItem() throws -> NSMenuItem {
+        let edit = try XCTUnwrap(MainMenu.make().items.first { $0.title == "Edit" }?.submenu)
+        return try XCTUnwrap(edit.items.first { $0.action == #selector(MainWindowController.focusPageSearch(_:)) })
+    }
+
+    /// The search item among the window toolbar's current items, as the user sees it.
+    private func searchItem(in window: NSWindow) -> NSSearchToolbarItem? {
+        window.toolbar?.items.compactMap { $0 as? NSSearchToolbarItem }.first
+    }
+
+    /// True when the field, or the field editor it is using, is the window's first responder.
+    private func isEditing(_ field: NSSearchField, in window: NSWindow) -> Bool {
+        window.firstResponder === field || (window.firstResponder as? NSText)?.delegate === field
+    }
+
+    private func firstTableView(in view: NSView) -> NSTableView? {
+        if let table = view as? NSTableView { return table }
+        for subview in view.subviews {
+            if let found = firstTableView(in: subview) { return found }
         }
         return nil
     }

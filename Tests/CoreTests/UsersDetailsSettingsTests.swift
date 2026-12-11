@@ -188,6 +188,47 @@ final class UsersDetailsSettingsTests: XCTestCase {
                                          UIFormat.metric(busy.cpuPercent)])
     }
 
+    /// Search covers process name, PID, owner name and the real executable path, and nothing else.
+    func testDetailsSearchMatchesOnlyNamePIDOwnerAndRealExecutablePath() throws {
+        XCTAssertEqual(ProcessInspectorModel.architectureLabel(.appleSilicon), "Apple Silicon")
+        let alpha = makeDetailsProcess(pid: 1001, name: "Alpha", cpu: 33, parentPID: 7345,
+                                       threadCount: 8123, architecture: .appleSilicon)
+        let bravo = makeDetailsProcess(pid: 2002, name: "Bravo", cpu: 12, executablePath: .some(nil),
+                                       architecture: .appleSilicon)
+        let controller = DetailsViewController(autosaveName: nil)
+        controller.loadViewIfNeeded()
+        controller.update(snapshot: makeDetailsSnapshot(processes: [alpha, bravo]))
+        controller.view.frame = NSRect(x: 0, y: 0, width: 1200, height: 700)
+        controller.view.layoutSubtreeIfNeeded()
+        let table = try XCTUnwrap(allDescendants(of: controller.view).compactMap { $0 as? NSTableView }
+            .first { $0.accessibilityIdentifier() == "details.table" })
+        let search = try XCTUnwrap(controller.toolbarItem(for: controller.toolbarItemIdentifiers[0]) as? NSSearchToolbarItem)
+        let path = try XCTUnwrap(table.tableColumns.first { $0.identifier.rawValue == "path" })
+        XCTAssertTrue(path.isHidden, "the path column starts hidden; search must still reach the path")
+
+        func matches(_ query: String) -> [String] {
+            search.searchField.stringValue = query
+            _ = search.searchField.sendAction(search.searchField.action, to: search.searchField.target)
+            return (0..<table.numberOfRows).compactMap { row in
+                cellLabel(in: table, row: row, key: "name")?.stringValue
+            }
+        }
+
+        XCTAssertEqual(matches(""), ["Alpha", "Bravo"])
+        // Name, PID, owner name and path, with the Path column hidden.
+        XCTAssertEqual(matches("alph"), ["Alpha"])
+        XCTAssertEqual(matches("2002"), ["Bravo"])
+        XCTAssertEqual(matches(UIFormat.ownerName(501)), ["Alpha", "Bravo"])
+        XCTAssertEqual(matches("/Applications/Alpha.app/Contents"), ["Alpha"])
+        // Metric text, architecture, thread count, parent PID and the path placeholder never match.
+        for query in ["%", "Apple Silicon", "apple", "33%", "1.5", "8123", "7345", "—", "Unavailable"] {
+            XCTAssertEqual(matches(query), [], "\"\(query)\" must not match any row")
+        }
+        let empty = try XCTUnwrap(allDescendants(of: controller.view).compactMap { $0 as? EmptyStateView }.first)
+        XCTAssertFalse(empty.isHidden)
+        XCTAssertNotNil(labelField(stringValue: "No processes match \"Unavailable\"", in: empty))
+    }
+
     func testDetailsUserColumnChoiceSurvivesCapabilityTransitionsAndRestart() throws {
         let suite = "DetailsColumnPreferences-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -490,14 +531,18 @@ final class UsersDetailsSettingsTests: XCTestCase {
         XCTAssertTrue(plural.hasPrefix("2 user records · updated"), plural)
     }
 
-    private func makeDetailsProcess(pid: Int32, name: String, cpu: Double) -> ProcessSnapshot {
+    private func makeDetailsProcess(pid: Int32, name: String, cpu: Double, parentPID: Int32 = 1,
+                                    executablePath: String?? = nil, threadCount: Int32? = nil,
+                                    architecture: ProcessArchitecture? = nil) -> ProcessSnapshot {
         let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
         let identity = ProcessIdentity(pid: pid,
                                        startTime: ProcessStartTime(secondsSinceEpoch: Int64(pid), microseconds: 0))
-        let parent = ProcessIdentity(pid: 1, startTime: ProcessStartTime(secondsSinceEpoch: 1, microseconds: 0))
+        let parent = ProcessIdentity(pid: parentPID,
+                                     startTime: ProcessStartTime(secondsSinceEpoch: Int64(parentPID), microseconds: 0))
         return ProcessSnapshot(
             id: identity, parentIdentity: parent, childIdentities: [], name: name,
-            executablePath: "/Applications/\(name).app/Contents/MacOS/\(name)", ownerUID: 501, isCurrentUser: false,
+            executablePath: executablePath ?? "/Applications/\(name).app/Contents/MacOS/\(name)",
+            ownerUID: 501, isCurrentUser: false,
             cpuPercent: MetricReading(value: cpu, unit: .percent, timestamp: timestamp),
             memoryBytes: MetricReading(value: 1_500_000_000, unit: .bytes, timestamp: timestamp),
             diskReadBytesPerSecond: MetricReading(value: 4_096, unit: .bytesPerSecond, timestamp: timestamp),
@@ -507,7 +552,8 @@ final class UsersDetailsSettingsTests: XCTestCase {
             advancedMetrics: [
                 .processNetwork: MetricReading(value: 2_048, unit: .bytesPerSecond, timestamp: timestamp),
                 .processGPUTime: MetricReading(value: 1.5, unit: .seconds, timestamp: timestamp)
-            ])
+            ],
+            threadCount: threadCount, architecture: architecture)
     }
 
     private func makeAppDependencies() -> AppDependencies {

@@ -10,7 +10,7 @@ enum DetailsPresentation {
 }
 
 @MainActor
-final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopoverDelegate {
+final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopoverDelegate, NSUserInterfaceValidations {
     private static let searchIdentifier = NSToolbarItem.Identifier("details.search")
     private static let columnVisibilityDefaultsKey = "details.columns.visibility.v1"
     private static let asynchronousFormattingThreshold = 256
@@ -29,6 +29,8 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
     private var processIdentityByRowID: [String: ProcessIdentity] = [:]
     private var rowIDByProcessIdentity: [ProcessIdentity: String] = [:]
     private var processByRowID: [String: ProcessSnapshot] = [:]
+    /// Text the search box may match per row: name, PID, owner name and the real executable path.
+    private var searchTextByRowID: [String: [String]] = [:]
     private let contextMenu = NSMenu()
     /// Explicit choices override temporary capability-based defaults.
     private var columnVisibilityOverrides: [String: Bool]
@@ -266,8 +268,20 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
         processByRowID = Dictionary(sorted.map {
             ("details.process.\($0.id.pid)", $0)
         }, uniquingKeysWith: { first, _ in first })
+        searchTextByRowID = Dictionary(sorted.map {
+            ("details.process.\($0.id.pid)", Self.searchText(for: $0))
+        }, uniquingKeysWith: { first, _ in first })
         allRows = rows
         filterRows()
+    }
+
+    /// Only these fields are searchable. Metric cells, hidden columns, parent PID and the "Unavailable"
+    /// placeholders are not, so a query never matches text that is not about the process itself.
+    private static func searchText(for process: ProcessSnapshot) -> [String] {
+        var text = [process.name, String(process.id.pid)]
+        if let ownerUID = process.ownerUID { text.append(UIFormat.ownerName(ownerUID)) }
+        if let path = process.executablePath { text.append(path) }
+        return text
     }
 
     private func updateCapabilityBanner(snapshot: MonitoringSnapshot) {
@@ -376,8 +390,13 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
     }
 
     @objc private func inspectClickedProcess(_ sender: NSMenuItem) {
-        guard let process = sender.representedObject as? ProcessSnapshot,
-              let snapshot = currentSnapshot,
+        guard let process = sender.representedObject as? ProcessSnapshot else { return }
+        inspect(process: process)
+    }
+
+    /// Opens the Inspect popover for `process`, anchored to its row. Shared by the row menu and the Process menu.
+    private func inspect(process: ProcessSnapshot) {
+        guard let snapshot = currentSnapshot,
               let rowID = rowIDByProcessIdentity[process.id],
               let rowIndex = model.rows.firstIndex(where: { $0.id == rowID }) else { return }
         closeInspector()
@@ -426,6 +445,51 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
         inspectorPopover = nil
         inspectorController = nil
         inspectedProcessIdentity = nil
+    }
+
+    // MARK: Process menu
+
+    /// The process behind the selected row, only while that row still shows the same live identity.
+    private var selectedProcess: ProcessSnapshot? {
+        guard let selectedRowID, let process = processByRowID[selectedRowID],
+              selectedProcessIdentity == nil || selectedProcessIdentity == process.id else { return nil }
+        return process
+    }
+
+    /// The Process menu's Quit, Force Quit and Inspect act on the selected row. They share the row menu's flows,
+    /// which revalidate the process identity before anything is signalled.
+    @objc func quitSelectedProcess(_ sender: Any?) {
+        guard let process = selectedProcess else { return }
+        performProcessTermination(process, force: false)
+    }
+
+    @objc func forceQuitSelectedProcess(_ sender: Any?) {
+        guard let process = selectedProcess else { return }
+        performProcessTermination(process, force: true)
+    }
+
+    @objc func inspectSelectedProcess(_ sender: Any?) {
+        guard let process = selectedProcess else { return }
+        inspect(process: process)
+    }
+
+    /// Same enablement as the row menu in `configureContextMenu`.
+    func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        let action = item.action
+        let isQuit = action == #selector(quitSelectedProcess(_:))
+        guard isQuit || action == #selector(forceQuitSelectedProcess(_:)) || action == #selector(inspectSelectedProcess(_:)) else {
+            return true
+        }
+        let process = selectedProcess
+        let isFinder = process.map(ProcessesViewController.isRelaunchableFinder) ?? false
+        if isQuit {
+            (item as? NSMenuItem)?.title = isFinder ? String(localized: "Relaunch Finder") : String(localized: "Quit Process")
+        }
+        guard let process else { return false }
+        let canTerminate = dependencies != nil && !ProcessesViewController.isProtectedFromQuit(process)
+        if isQuit { return dependencies != nil && (canTerminate || isFinder) }
+        if action == #selector(forceQuitSelectedProcess(_:)) { return canTerminate && !isFinder }
+        return true
     }
 
     private func performProcessTermination(_ process: ProcessSnapshot, force: Bool) {
@@ -490,7 +554,7 @@ final class DetailsViewController: NSViewController, SnapshotUpdating, NSPopover
     @objc private func filterRows() {
         let query = searchItem.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = allRows.filter { row in
-            query.isEmpty || row.values.contains { $0.localizedCaseInsensitiveContains(query) }
+            query.isEmpty || searchTextByRowID[row.id]?.contains { $0.localizedCaseInsensitiveContains(query) } == true
         }
         updateEmptyState(query: query, matchCount: rows.count)
         let previousSelection = selectedRowID

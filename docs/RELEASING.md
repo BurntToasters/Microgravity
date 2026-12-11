@@ -60,6 +60,17 @@ Hosted CI (`.github/workflows/ci.yml`) runs the Node suite, project and version 
 
 `npm run release:prepare` runs `test:all -- --skip-ui` by default: version, project, and workspace checks, the Node suite, and Core XCTest. It records its 24-hour quality proof only after success, and the proof's `gate` field names the command that ran. Set `MICROGRAVITY_RELEASE_UI_TESTS=1` to include the UI suite in a release run. The UI suite is slow and takes over the desktop, so run the full `npm run test:all` (signed, on a logged-in session) whenever a change touches the interface, and before a release that contains interface changes since the last full run. An older `--skip-ui` run recorded on 2026-11-08 executed 220 Core tests, 0 failed, 0 skipped, from the `~/Documents` checkout without hanging. That count is superseded by the 2026-11-08 results below.
 
+### 0.3.2 results
+
+- Core XCTest (`MicrogravityCoreTests`), 2026-12-10, branch `next-0.3.2`, Apple M5 Pro MacBook Pro, macOS 27.2.1, unsigned, run from the `~/Documents` checkout without hanging: 526 tests, 525 passed, 0 failed, 1 skipped (`testTerminationRightIsNotGrantedWithoutInteraction`: the installed termination authorization policy is missing on this Mac).
+- Full gate, `npm run test:all` (unsigned UI, nothing else driving the desktop): pass on 2026-12-10. Version, project and validate checks passed; Node tests 41/41; Core XCTest 526 tests, 525 passed, 0 failed, 1 skipped (same skip as above); UI XCTest (`MicrogravityUITests`) 32 tests, 32 passed, 0 failed. Dirty worktree, so no release proof was recorded. A signed UI run is still pending.
+- Earlier full runs the same day failed 2 to 3 UI tests each, a different set every time. In each run a click, key press, or menu did not reach the app because it lost focus. Another project's GUI E2E suite (WebdriverIO) was running on the same desktop during at least the last failing run. Run the UI suite only when no other UI automation is active.
+- `testProcessesSummaryShortcutsNavigateByPointerAndKeyboardAtBothWindowSizes` already failed intermittently on the 0.3.1 baseline (`c8f41d8`: 2 of 5 runs, "Timed out while synthesizing event" on an Option-Command digit). The test now activates the app before each keyboard step, and it then passed 10 runs without a dropped key event.
+- The new `testDetailsSearchMatchesProcessFieldsAndNotMetricOrArchitectureText` had a lookup bug in its first run, which was fixed.
+- Evidence bundles (git-ignored): `test-results/0.3.2/Microgravity.xcresult` (passing full run) and, under `test-results/0.3.2/earlier/`, the failing-run reruns, the baseline and post-fix repetition runs of the summary shortcuts test.
+- Release smoke, `npm run build:release-smoke`: pass (rerun after all changes).
+- Pending on a physical Mac: the App Nap effect was not measured live. Minimize the app for a few minutes, confirm there are no gap markers in the 5-minute Performance graph, and confirm Activity Monitor's App Nap column reads "No" for Microgravity.
+
 ### 0.3.0 results
 
 - Core gate, `npm run test:all -- --skip-ui`: pass on 2026-11-23 (Apple M5 Pro, dirty worktree, so no release proof recorded). 481 core XCTest tests, 0 failures; Node tests 39/39 pass; version sync, project sync and validate ok.

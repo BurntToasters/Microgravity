@@ -6,6 +6,9 @@ public final class DefaultMonitoringStore: MonitoringStore {
     /// A 0.5-second cadence needs 7,201 samples to show both ends of the one-hour window.
     public static let maximumGraphSamples = 7_201
     private static let historySummaryRefreshInterval: TimeInterval = 20
+    /// After start or resume, the first follow-up sample comes after the interval or this long, whichever is shorter,
+    /// so slow intervals do not leave every rate at "Warming up" for a full period.
+    private static let defaultFirstFollowUpLimit: Duration = .seconds(1)
 
     private struct HistorySummaryCache {
         let summaries: [DailyHistorySummary]
@@ -22,6 +25,7 @@ public final class DefaultMonitoringStore: MonitoringStore {
     private let collector: any MonitoringCollecting
     private let historyStore: (any MonitoringHistoryManaging)?
     private let now: @Sendable () -> Date
+    private let firstFollowUpLimit: Duration
     private var dayCalendar: HistoryDayCalendar
     private var pollingTask: Task<Void, Never>?
     private var historyWriteTask: Task<Void, Error>?
@@ -44,16 +48,19 @@ public final class DefaultMonitoringStore: MonitoringStore {
         self.collector = collector
         self.historyStore = historyStore
         now = { Date() }
+        firstFollowUpLimit = Self.defaultFirstFollowUpLimit
         dayCalendar = HistoryDayCalendar()
     }
 
     init(collector: any MonitoringCollecting,
          historyStore: (any MonitoringHistoryManaging)? = nil,
          now: @escaping @Sendable () -> Date,
-         timeZone: TimeZone? = nil) {
+         timeZone: TimeZone? = nil,
+         firstFollowUpLimit: Duration = DefaultMonitoringStore.defaultFirstFollowUpLimit) {
         self.collector = collector
         self.historyStore = historyStore
         self.now = now
+        self.firstFollowUpLimit = firstFollowUpLimit
         dayCalendar = HistoryDayCalendar(timeZone: timeZone)
     }
 
@@ -61,13 +68,13 @@ public final class DefaultMonitoringStore: MonitoringStore {
         self.interval = interval
         isRunning = true
         isPaused = false
-        schedulePolling()
+        schedulePolling(fastFirstFollowUp: true)
     }
 
     public func setInterval(_ interval: MonitoringInterval) {
         guard self.interval != interval else { return }
         self.interval = interval
-        if isRunning && !isPaused { schedulePolling() }
+        if isRunning && !isPaused { schedulePolling(fastFirstFollowUp: false) }
     }
 
     public func pause() {
@@ -83,7 +90,7 @@ public final class DefaultMonitoringStore: MonitoringStore {
     public func resume() {
         guard isPaused else { return }
         isPaused = false
-        if isRunning { schedulePolling() }
+        if isRunning { schedulePolling(fastFirstFollowUp: true) }
     }
 
     public func stop() {
@@ -239,17 +246,21 @@ public final class DefaultMonitoringStore: MonitoringStore {
         onSnapshot?(cleared)
     }
 
-    private func schedulePolling() {
+    private func schedulePolling(fastFirstFollowUp: Bool) {
         pollingTask?.cancel()
         guard isRunning, !isPaused else { return }
+        let followUpLimit = firstFollowUpLimit
         pollingTask = Task { @MainActor [weak self] in
             // Samples start on a fixed grid so collection time does not stretch the period.
             let clock = ContinuousClock()
             var nextSample = clock.now
+            var useFastFollowUp = fastFirstFollowUp
             while let self, self.isRunning, !self.isPaused, !Task.isCancelled {
                 await self.refreshNow()
                 let period = Duration.seconds(self.interval.rawValue)
-                nextSample = nextSample.advanced(by: period)
+                // Only the first step is shortened; the grid continues from that deadline.
+                nextSample = nextSample.advanced(by: useFastFollowUp ? min(period, followUpLimit) : period)
+                useFastFollowUp = false
                 let current = clock.now
                 if nextSample <= current {
                     // Behind schedule: skip the missed ticks instead of bursting to catch up.

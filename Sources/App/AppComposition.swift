@@ -73,6 +73,7 @@ enum AppComposition {
         let interval = MonitoringInterval(rawValue: storedInterval) ?? .oneSecond
         store.start(interval: interval)
         observeAppActivation(advancedCollector, localNettopStream: localNettopStream)
+        observeSamplingActivity(store)
         return AppDependencies(
             monitoringStore: store,
             processActions: PrivilegedProcessActionController(),
@@ -93,6 +94,20 @@ enum AppComposition {
         _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                    object: nil, queue: .main) { _ in
             localNettopStream.stop()
+        }
+    }
+
+    /// Holds an activity while sampling runs unpaused, so App Nap does not delay ticks into sleep gaps.
+    /// The observer closure owns the guard for the life of the app.
+    private static func observeSamplingActivity(_ store: DefaultMonitoringStore) {
+        let activityGuard = SamplingActivityGuard()
+        activityGuard.update(isSampling: store.isRunning && !store.isPaused)
+        _ = NotificationCenter.default.addObserver(forName: .samplingStateDidChange,
+                                                   object: nil, queue: .main) { [weak store] _ in
+            guard let store else { return }
+            MainActor.assumeIsolated {
+                activityGuard.update(isSampling: store.isRunning && !store.isPaused)
+            }
         }
     }
 

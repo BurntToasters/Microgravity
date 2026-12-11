@@ -1,10 +1,10 @@
 # Implementation status
 
-Latest status for Microgravity 0.3.0 on branch `next-0.3.0`, checked 2026-11-23.
-Core tests and the remaining checks for the latest telemetry changes are on a
-physical Apple M5 Pro (`Mac17,9`, macOS 27.2.1). The 0.3.0 gate results recorded
-earlier on a virtual machine (`VirtualMac2,1`) are superseded by the table below.
-Historical 0.1.2 and 0.1.0 gate records are kept under Earlier records below.
+Latest status for Microgravity 0.3.2 on branch `next-0.3.2`, checked 2026-12-10,
+on a physical Apple M5 Pro MacBook Pro (macOS 27.2.1). The 0.3.0, 0.1.2 and
+0.1.0 gate records are kept under Earlier records below. The 0.3.0 results
+recorded earlier on a virtual machine (`VirtualMac2,1`) were superseded by the
+physical-Mac results in that record.
 Re-run signed release and UI gates from a clean checkout outside `~/Documents`
 (plus physical Apple Silicon and Intel hardware checks for live
 SMC/IOReport/AC-Battery power) before tagging.
@@ -13,7 +13,22 @@ Intended behavior is in [UI acceptance](UI_ACCEPTANCE.md). Collector, history,
 and process-action regressions are in [core failure cases](FAILURE_CASES_CORE.md).
 The release procedure and the manual UI checklist are in [RELEASING.md](RELEASING.md).
 
-## 0.3.0
+## 0.3.2
+
+Microgravity 0.3.2 is a sampling and search release:
+
+- **App Nap guard:** While sampling is running and not paused, the app holds one `ProcessInfo` activity (`.userInitiatedAllowingIdleSystemSleep`, `SamplingActivityGuard`), so App Nap does not throttle sampling while the window is hidden, minimized or covered. Late ticks used to become sleep gaps in graphs and App History. Idle system sleep and display sleep still happen. The activity ends when sampling is paused or stopped. It is held only in normal launches, not fixture or test launches. The effect was not measured live; only unit tests cover the guard.
+- **Fast first reading:** After launch or Resume, the second sample comes after at most 1 s, even at the 2 s and 5 s intervals, so rates leave "Warming up" sooner. Later samples keep the chosen interval. Changing the interval behaves as before, and intervals of 1 s or less are unchanged.
+- **Edit › Find (`⌘F`):** Replaces Process › Find Process. It focuses the toolbar search field on Processes, Details, App History, Startup, Services and Users, expanding it at narrow widths and working from the sidebar or a table. It is disabled on Performance and Settings.
+- **Details search:** Matches only process name, PID, owner name and executable path (searchable even with the Path column hidden). It no longer matches live metric text, architecture, threads, parent PID or the "Unavailable" placeholder, so results no longer flicker each sample.
+- **Process menu on Details:** Quit Process (`⌥⌘Q`), Force Quit… and Inspect… (`⌥⌘I`) act on the selected Details row with the same rules as the row's context menu: disabled with no selection, Quit and Force Quit disabled for protected processes, Finder shows Relaunch Finder with Force Quit disabled, and the identity check still refuses a process that changed or exited. Show in Details, Reveal and Copy Path stay Processes-only.
+- **Docs:** The graph history limit is 7,201 samples (`DefaultMonitoringStore.maximumGraphSamples`, one hour at 0.5 s), not 3,600.
+
+Still pending for 0.3.2: the UI suite ran unsigned, so a signed UI run is outstanding. Physical-Mac manual checks are also pending: minimize the app for a few minutes, confirm there are no gap markers in the 5-minute Performance graph, and confirm Activity Monitor's App Nap column reads "No" for Microgravity.
+
+## Earlier records
+
+### 0.3.0
 
 Microgravity 0.3.0 overhauls live telemetry, process grouping, and Task Manager UI ergonomics:
 
@@ -29,7 +44,20 @@ Physical-Mac checks have started on the Apple M5 Pro; the rest are listed below.
 
 ## Verification
 
-### Latest results (2026-11-23, branch `next-0.3.0`)
+### Latest results (2026-12-10, branch `next-0.3.2`)
+
+Apple M5 Pro MacBook Pro, macOS 27.2.1, unsigned, run from the `~/Documents` checkout without hanging.
+
+| Gate | Command | Result |
+| --- | --- | --- |
+| Full gate | `npm run test:all` | pass on 2026-12-10 (unsigned UI, dirty worktree, so no release proof recorded). |
+| Core XCTest | `MicrogravityCoreTests` | 526 tests: 525 passed, 0 failed, 1 skipped. The skip is `testTerminationRightIsNotGrantedWithoutInteraction`: the installed termination authorization policy is missing on this Mac. |
+| UI XCTest (unsigned) | `MicrogravityUITests` | 32 tests: 32 passed, 0 failed in the passing full gate. Earlier full runs the same day failed 2 to 3 tests each, a different set every time, because the app lost focus. Another project's GUI E2E suite was running on the same desktop during at least the last failing run. `testProcessesSummaryShortcutsNavigateByPointerAndKeyboardAtBothWindowSizes` was already intermittent on 0.3.1 (`c8f41d8`, 2 of 5 runs). It now activates the app before each keyboard step and passed 10 runs. A signed UI run is still pending. Evidence (git-ignored): `test-results/0.3.2/Microgravity.xcresult`, with investigation runs under `test-results/0.3.2/earlier/`. |
+| Node tests | `npm run test:node` | 41 tests, 41 passed, 0 failed. |
+| Release smoke | `npm run build:release-smoke` | pass (rerun after all changes) |
+| Physical Mac checks | see Still pending above | pending: App Nap check with a minimized app. The App Nap effect was not measured live. |
+
+### 0.3.0 results (2026-11-23, branch `next-0.3.0`)
 
 | Gate | Command | Result |
 | --- | --- | --- |

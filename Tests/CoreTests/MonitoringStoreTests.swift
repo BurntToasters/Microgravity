@@ -106,6 +106,113 @@ final class MonitoringStoreTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2.6, "collection time must not stretch the sampling period")
     }
 
+    func testColdStartAtFiveSecondsTakesTheSecondSampleAboutOneSecondLater() async {
+        let collector = TimingCollector(collectionDuration: .milliseconds(10))
+        let store = DefaultMonitoringStore(collector: collector)
+        store.start(interval: .fiveSeconds)
+
+        await waitForStarts(2, in: collector, timeout: 4)
+        store.stop()
+
+        let starts = await collector.startInstants
+        XCTAssertGreaterThanOrEqual(starts.count, 2, "a 5 s interval must not wait a full period for its second sample")
+        guard starts.count >= 2 else { return }
+        let gap = seconds(starts[0].duration(to: starts[1]))
+        XCTAssertGreaterThanOrEqual(gap, 0.9, "the follow-up must not run early")
+        XCTAssertLessThan(gap, 2.0, "the follow-up must come after about one second")
+    }
+
+    func testSamplesAfterTheFastFollowUpKeepTheFullIntervalGrid() async {
+        let collector = TimingCollector(collectionDuration: .milliseconds(10))
+        let store = DefaultMonitoringStore(collector: collector, now: { Date() }, firstFollowUpLimit: .milliseconds(250))
+        store.start(interval: .twoSeconds)
+
+        await waitForStarts(3, in: collector, timeout: 8)
+        store.stop()
+
+        let starts = await collector.startInstants
+        XCTAssertGreaterThanOrEqual(starts.count, 3)
+        guard starts.count >= 3 else { return }
+        let first = seconds(starts[0].duration(to: starts[1]))
+        let second = seconds(starts[1].duration(to: starts[2]))
+        XCTAssertGreaterThanOrEqual(first, 0.2)
+        XCTAssertLessThan(first, 1.0, "the follow-up uses the shortened delay")
+        XCTAssertGreaterThanOrEqual(second, 1.9, "later samples keep the full interval")
+        XCTAssertLessThan(second, 3.0)
+    }
+
+    func testHalfSecondIntervalHasNoFastFollowUp() async {
+        let collector = TimingCollector(collectionDuration: .milliseconds(10))
+        let store = DefaultMonitoringStore(collector: collector)
+        store.start(interval: .halfSecond)
+
+        await waitForStarts(3, in: collector, timeout: 5)
+        store.stop()
+
+        let starts = await collector.startInstants
+        XCTAssertGreaterThanOrEqual(starts.count, 3)
+        guard starts.count >= 3 else { return }
+        XCTAssertGreaterThanOrEqual(seconds(starts[0].duration(to: starts[1])), 0.45, "0.5 s cadence is unchanged")
+        XCTAssertGreaterThanOrEqual(seconds(starts[1].duration(to: starts[2])), 0.45)
+        XCTAssertLessThan(seconds(starts[0].duration(to: starts[2])), 1.6)
+    }
+
+    func testPausingDuringTheFastFollowUpWaitStopsFurtherCollection() async {
+        let collector = TimingCollector(collectionDuration: .milliseconds(10))
+        let store = DefaultMonitoringStore(collector: collector, now: { Date() }, firstFollowUpLimit: .milliseconds(400))
+        store.start(interval: .fiveSeconds)
+
+        await waitForStarts(1, in: collector, timeout: 4)
+        store.pause()
+        try? await Task.sleep(for: .milliseconds(900))
+        store.stop()
+
+        let starts = await collector.startInstants
+        XCTAssertEqual(starts.count, 1, "no sample may run after a pause during the follow-up wait")
+        let overlaps = await collector.maximumConcurrentCollections
+        XCTAssertLessThanOrEqual(overlaps, 1)
+    }
+
+    func testResumeSchedulesAFastFollowUpAndNeverOverlapsCollections() async {
+        let collector = TimingCollector(collectionDuration: .milliseconds(10))
+        let store = DefaultMonitoringStore(collector: collector, now: { Date() }, firstFollowUpLimit: .milliseconds(300))
+        store.start(interval: .fiveSeconds)
+        await waitForStarts(2, in: collector, timeout: 4)
+        store.pause()
+        // Let the in-flight collection finish so resume's immediate sample is not skipped as overlapping.
+        try? await Task.sleep(for: .milliseconds(100))
+        let beforeResume = await collector.startCount()
+
+        store.resume()
+        await waitForStarts(beforeResume + 2, in: collector, timeout: 4)
+        store.stop()
+
+        let starts = await collector.startInstants
+        XCTAssertGreaterThanOrEqual(starts.count, beforeResume + 2)
+        guard starts.count >= beforeResume + 2 else { return }
+        let gap = seconds(starts[beforeResume].duration(to: starts[beforeResume + 1]))
+        XCTAssertLessThan(gap, 1.5, "resume gets the same fast follow-up as start")
+        let overlaps = await collector.maximumConcurrentCollections
+        XCTAssertLessThanOrEqual(overlaps, 1)
+    }
+
+    func testSetIntervalWhileRunningAddsNoFastFollowUp() async {
+        let collector = TimingCollector(collectionDuration: .milliseconds(10))
+        let store = DefaultMonitoringStore(collector: collector, now: { Date() }, firstFollowUpLimit: .milliseconds(100))
+        store.start(interval: .twoSeconds)
+        await waitForStarts(2, in: collector, timeout: 4)
+        let beforeChange = await collector.startCount()
+
+        store.setInterval(.fiveSeconds)
+        // The retimed loop samples immediately, then waits the full new interval.
+        await waitForStarts(beforeChange + 1, in: collector, timeout: 4)
+        try? await Task.sleep(for: .milliseconds(1_500))
+        store.stop()
+
+        let count = await collector.startCount()
+        XCTAssertEqual(count, beforeChange + 1, "setInterval must not schedule a shortened follow-up")
+    }
+
     func testStopDuringHistoryRecordSuppressesTheHistoryFollowUp() async {
         let history = SuspendedRecordingHistoryStore()
         let store = DefaultMonitoringStore(collector: StaticCollector(), historyStore: history)
@@ -595,12 +702,17 @@ private actor RateSequenceCollector: MonitoringCollecting {
 private actor TimingCollector: MonitoringCollecting {
     private let collectionDuration: Duration
     private(set) var startInstants: [ContinuousClock.Instant] = []
+    private(set) var maximumConcurrentCollections = 0
+    private var activeCollections = 0
 
     init(collectionDuration: Duration) { self.collectionDuration = collectionDuration }
 
     func collect(at timestamp: Date) async -> MonitoringSnapshot {
         startInstants.append(ContinuousClock.now)
+        activeCollections += 1
+        maximumConcurrentCollections = max(maximumConcurrentCollections, activeCollections)
         try? await Task.sleep(for: collectionDuration)
+        activeCollections -= 1
         return CoreTestFixtures.snapshot(timestamp: timestamp)
     }
 
@@ -623,6 +735,14 @@ private final class GraphSampleClock: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         self.value = value
+    }
+}
+
+/// Polls until the collector has started `count` collections or `timeout` seconds pass. Callers assert on the result.
+private func waitForStarts(_ count: Int, in collector: TimingCollector, timeout: Double) async {
+    let limit = ContinuousClock.now.advanced(by: .seconds(timeout))
+    while await collector.startCount() < count, ContinuousClock.now < limit {
+        try? await Task.sleep(nanoseconds: 10_000_000)
     }
 }
 

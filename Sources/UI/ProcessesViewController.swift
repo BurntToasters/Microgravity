@@ -1382,11 +1382,6 @@ final class ProcessesViewController: NSViewController, SnapshotUpdating, PageToo
         ProcessGroupExpansionPersistence.save(expandedGroups, to: defaults)
     }
 
-    /// Focuses the toolbar search field (⌘F).
-    @objc func focusProcessSearch(_ sender: Any?) {
-        searchItem.beginSearchInteraction()
-    }
-
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         let action = item.action
         if action == #selector(quitSelectedProcess(_:)) {

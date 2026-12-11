@@ -21,7 +21,15 @@
 
 ## 0.3.2
 
-Release notes pending.
+- **Sampling:** While sampling is running and not paused, Microgravity holds one macOS activity so App Nap does not throttle sampling when the window is hidden, minimized or covered. Late ticks no longer turn into sleep gaps in graphs and App History. Idle system sleep and display sleep still happen, and the activity ends when sampling is paused or stopped.
+- **Sampling:** After launch or Resume, the second sample comes after at most 1 second, even at the 2 s and 5 s intervals, so rates leave "Warming up" sooner. Later samples keep the chosen interval, and changing the interval behaves as before.
+- **Find:** Edit › Find (`⌘F`) replaces Process › Find Process and focuses the toolbar search field on Processes, Details, App History, Startup, Services and Users. It expands the field at narrow window widths and works when focus is in the sidebar or a table.
+- **Find:** Edit › Find is disabled on Performance and Settings, which have no search field.
+- **Details:** Search matches only process name, PID, owner name and executable path. It no longer matches live metric text, architecture, threads, parent PID or the "Unavailable" placeholder, so results no longer flicker each sample.
+- **Details:** The executable path is searchable even when the Path column is hidden.
+- **Details:** With Details on screen, the Process menu's Quit Process (`⌥⌘Q`) and Force Quit… act on the selected row, with the same rules as the row's context menu. Both are disabled with no selection or for protected processes, and the identity check still refuses a process that changed or exited.
+- **Details:** The Process menu's Inspect… (`⌥⌘I`) opens the selected row's inspector. For Finder, the menu shows Relaunch Finder and Force Quit stays disabled. Show in Details, Reveal and Copy Path stay Processes-only.
+- **Docs:** Graph history keeps up to 7,201 samples, one hour at the fastest 0.5 s interval, not 3,600 as the acceptance and failure-case documents said.
 
 ## 0.3.1
 

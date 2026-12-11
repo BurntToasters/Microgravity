@@ -99,7 +99,6 @@ final class MainWindowController: NSWindowController {
 
     /// Process menu actions implemented by the Processes page. Explicit so unrelated actions are never forwarded.
     private static let processPageActions: [Selector] = [
-        #selector(ProcessesViewController.focusProcessSearch(_:)),
         #selector(ProcessesViewController.quitSelectedProcess(_:)),
         #selector(ProcessesViewController.forceQuitSelectedProcess(_:)),
         #selector(ProcessesViewController.showSelectedProcessInDetails(_:)),
@@ -108,14 +107,18 @@ final class MainWindowController: NSWindowController {
         #selector(ProcessesViewController.copySelectedPath(_:))
     ]
 
-    /// The Processes page is in the responder chain only while focus is inside it. The window controller is
-    /// always in the chain, so it routes these actions to the page on screen. Menu items then validate through it.
+    /// The Processes and Details pages are in the responder chain only while focus is inside them. The window
+    /// controller is always in the chain, so it routes these actions to the page on screen, and only when that page
+    /// implements the action: Details answers Quit, Force Quit and Inspect, not the Processes-only actions.
+    /// Menu items then validate through the page.
     override func supplementalTarget(forAction action: Selector, sender: Any?) -> Any? {
         guard Self.processPageActions.contains(action),
-              let processes = root.currentPageController as? ProcessesViewController else {
+              let page = root.currentPageController,
+              page is ProcessesViewController || page is DetailsViewController,
+              page.responds(to: action) else {
             return super.supplementalTarget(forAction: action, sender: sender)
         }
-        return processes
+        return page
     }
 
     // MARK: Menu and responder actions
@@ -128,6 +131,12 @@ final class MainWindowController: NSWindowController {
 
     @objc func showSettings(_ sender: Any?) {
         root.select(.settings)
+    }
+
+    /// Edit › Find (⌘F): focuses the current page's toolbar search field, expanding it if the toolbar collapsed it.
+    /// A window action rather than a page one, so it works from the sidebar and any table.
+    @objc func focusPageSearch(_ sender: Any?) {
+        mainToolbar.pageSearchItem?.beginSearchInteraction()
     }
 
     @objc func toggleSidebar(_ sender: Any?) {
@@ -192,9 +201,13 @@ final class MainWindowController: NSWindowController {
 }
 
 extension MainWindowController: NSUserInterfaceValidations {
-    /// Sampling items reflect the store. Every other action this controller answers stays enabled, as before.
+    /// Sampling items reflect the store and Find needs a search field on the page. Every other action this
+    /// controller answers stays enabled, as before.
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         let store = dependencies.monitoringStore
+        if item.action == #selector(focusPageSearch(_:)) {
+            return mainToolbar.pageSearchItem != nil
+        }
         if item.action == #selector(toggleSampling(_:)) {
             (item as? NSMenuItem)?.title = store.isPaused
                 ? String(localized: "Resume Sampling") : String(localized: "Pause Sampling")

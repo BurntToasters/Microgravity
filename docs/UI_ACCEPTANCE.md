@@ -26,8 +26,15 @@ argument alone cannot switch a production build to fixture data.
   (Option-Command-T), and **Pause Sampling** (Option-Command-P), which changes
   to **Resume Sampling** while sampling is paused. Its **Refresh Interval**
   submenu offers the same four intervals as Settings and marks the current one.
+  The Edit menu has **Find** (Command-F), which focuses the toolbar search field
+  of the current page. It works on Processes, Details, App History, Startup,
+  Services, and Users, expands the field when the toolbar has collapsed it at
+  narrow widths, and works when focus is in the sidebar or a table. It is
+  disabled on Performance and Settings, which have no search field.
   The Process menu has **Inspect…** (Option-Command-I), which works from any
-  focus inside the window.
+  focus inside the window. With Details on screen, **Quit Process**
+  (Option-Command-Q), **Force Quit…**, and **Inspect…** act on the selected
+  Details row (see Processes and Details).
 - Closing the last window terminates the app. No storyboard or SwiftUI is used.
 - Sidebar items, tables, outline rows, headers, graph controls, toolbar items,
   actions, and dialogs have stable accessibility identifiers and keyboard
@@ -80,6 +87,16 @@ argument alone cannot switch a production build to fixture data.
   **Copy Path**, and **Copy PID**. Reveal in Finder and Copy Path are disabled
   when the path is unavailable. Show in Processes opens Processes with that
   process selected and its group expanded.
+- Details search matches only process name, PID, owner name, and executable
+  path. The path is searchable even when the Path column is hidden. It does not
+  match live metric text, architecture, threads, parent PID, or the
+  "Unavailable" placeholder, so results do not change from sample to sample.
+- With Details on screen, the menu-bar **Quit Process**, **Force Quit…**, and
+  **Inspect…** act on the selected row with the same rules as its context menu.
+  All three are disabled with no selection. Quit and Force Quit are disabled for
+  protected processes. For Finder, Quit shows **Relaunch Finder** and Force Quit
+  is disabled. The core identity check still refuses a process that changed or
+  exited. **Show in Details**, **Reveal**, and **Copy Path** stay Processes-only.
 - Quit asks the core to act on the selected stable identity. Force Quit requires
   confirmation in a window sheet. The core must revalidate that identity at
   action time; if the PID was reused or the target exited, the UI reports that
@@ -127,8 +144,8 @@ and the Settings caption must match it.
   shows "Sample gap". Graphs with two series, Disk and Network, have a legend
   below them. Unsupported and temporarily unavailable metrics have distinct
   states from a measured zero.
-- Graph history keeps up to 3600 samples, which is one hour at one-second
-  sampling. The Performance header subtitle tells the user to hover a graph to
+- Graph history keeps up to 7,201 samples, which is one hour at the fastest
+  0.5-second interval (`DefaultMonitoringStore.maximumGraphSamples`). The Performance header subtitle tells the user to hover a graph to
   read a sample.
 - Hardware specifications (CPU chip/model, RAM, boot disk model/capacity, GPU
   model/cores, active interface) appear in detail headers when reported.

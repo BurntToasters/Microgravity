@@ -76,6 +76,9 @@ final class MicrogravityUITests: XCTestCase {
 
                 element("navigation.item.processes", in: app).click()
                 XCTAssertTrue(shortcut.waitForExistence(timeout: 3))
+                // The runner can take focus between steps; a key sent then never reaches the app
+                // ("Timed out while synthesizing event"), so make the app frontmost first.
+                app.activate()
                 app.typeKey(destination.key, modifierFlags: [.command, .option])
                 XCTAssertTrue(element(destination.graph, in: app).waitForExistence(timeout: 3),
                               "keyboard activation must select \(destination.metric) at \(size.name)")
@@ -449,6 +452,145 @@ final class MicrogravityUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["details.capability-state"].label.contains("needs the optional helper"))
         XCTAssertFalse(element("details.group.fixture-editor", in: app).exists)
         attachScreenshot(app, named: "Details")
+    }
+
+    func testDetailsSearchMatchesProcessFieldsAndNotMetricOrArchitectureText() {
+        let app = launchFixture()
+        element("navigation.item.details", in: app).click()
+        XCTAssertTrue(row("details.process.411", in: "details.table", app: app).waitForExistence(timeout: 3))
+        let search = element("details.search", in: app)
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.click()
+
+        // Metric cells end in "%" and the architecture column says "Apple Silicon", but neither is searchable.
+        search.typeText("%")
+        XCTAssertTrue(noMatchTitle(containing: "%", in: app).waitForExistence(timeout: 3))
+        XCTAssertFalse(row("details.process.411", in: "details.table", app: app).exists)
+        search.typeKey("a", modifierFlags: .command)
+        search.typeText("Apple Silicon")
+        XCTAssertTrue(noMatchTitle(containing: "Apple Silicon", in: app).waitForExistence(timeout: 3))
+
+        search.typeKey("a", modifierFlags: .command)
+        search.typeText("Renderer Worker")
+        XCTAssertTrue(row("details.process.411", in: "details.table", app: app).waitForExistence(timeout: 3))
+        XCTAssertFalse(row("details.process.620", in: "details.table", app: app).exists)
+        attachScreenshot(app, named: "Details search")
+    }
+
+    func testCommandFFocusesTheSearchFieldOnEverySearchPageAndIsDisabledElsewhere() {
+        let app = launchFixture()
+        let pages = [
+            ("processes", "process.search"),
+            ("details", "details.search"),
+            ("history", "history.search"),
+            ("startup", "startup.search"),
+            ("services", "services.search"),
+            ("users", "users.search")
+        ]
+        for (page, searchIdentifier) in pages {
+            element("navigation.item.\(page)", in: app).click()
+            let search = element(searchIdentifier, in: app)
+            XCTAssertTrue(search.waitForExistence(timeout: 5), "\(searchIdentifier) should exist")
+            // Focus is in the sidebar after the click, so this also proves the shortcut reaches the toolbar.
+            app.typeKey("f", modifierFlags: .command)
+            app.typeText("qz\(page)")
+            let expected = "qz\(page)"
+            let landed = NSPredicate(format: "value == %@", expected)
+            expectation(for: landed, evaluatedWith: search)
+            waitForExpectations(timeout: 3)
+            attachScreenshot(app, named: "Command-F \(page)")
+            // Leave the field empty so later pages are not filtered by a stale query.
+            app.typeKey("a", modifierFlags: .command)
+            app.typeKey(.delete, modifierFlags: [])
+        }
+
+        element("navigation.item.performance", in: app).click()
+        XCTAssertTrue(element("performance.graph.cpu-total", in: app).waitForExistence(timeout: 5))
+        let edit = app.menuBars.menuBarItems["Edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 3))
+        edit.click()
+        let find = app.menuItems.matching(identifier: "focusPageSearch:").firstMatch
+        XCTAssertTrue(find.waitForExistence(timeout: 3))
+        XCTAssertFalse(find.isEnabled, "Find has no search field on Performance")
+        app.typeKey(.escape, modifierFlags: [])
+
+        element("navigation.item.settings", in: app).click()
+        XCTAssertTrue(element("settings.appearance", in: app).waitForExistence(timeout: 5))
+        edit.click()
+        XCTAssertTrue(find.waitForExistence(timeout: 3))
+        XCTAssertFalse(find.isEnabled, "Find has no search field on Settings")
+        app.typeKey(.escape, modifierFlags: [])
+    }
+
+    func testDetailsProcessMenuForceQuitAndInspectActOnTheSelectedRow() {
+        let app = launchFixture()
+        element("navigation.item.details", in: app).click()
+        let process = row("details.process.411", in: "details.table", app: app)
+        XCTAssertTrue(process.waitForExistence(timeout: 3))
+
+        // Nothing selected: the Process menu items are disabled.
+        openProcessMenu(in: app)
+        XCTAssertFalse(app.menuItems.matching(identifier: "forceQuitSelectedProcess:").firstMatch.isEnabled)
+        XCTAssertFalse(app.menuItems.matching(identifier: "inspectSelectedProcess:").firstMatch.isEnabled)
+        app.typeKey(.escape, modifierFlags: [])
+
+        process.click()
+        XCTAssertTrue(process.isSelected)
+        openProcessMenu(in: app)
+        let force = app.menuItems.matching(identifier: "forceQuitSelectedProcess:").firstMatch
+        XCTAssertTrue(force.waitForExistence(timeout: 3))
+        XCTAssertTrue(force.isEnabled)
+        force.click()
+        let confirmation = app.sheets.firstMatch
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
+        let target = confirmation.staticTexts.matching(
+            NSPredicate(format: "value CONTAINS[c] %@", "(process 411)")
+        ).firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 3), confirmation.debugDescription)
+        confirmation.buttons["Cancel"].click()
+        XCTAssertFalse(app.sheets.firstMatch.waitForExistence(timeout: 1))
+        XCTAssertTrue(row("details.process.411", in: "details.table", app: app).isSelected,
+                      "Cancel leaves the process running and selected")
+
+        openProcessMenu(in: app)
+        let inspect = app.menuItems.matching(identifier: "inspectSelectedProcess:").firstMatch
+        XCTAssertTrue(inspect.waitForExistence(timeout: 3))
+        XCTAssertTrue(inspect.isEnabled)
+        inspect.click()
+        XCTAssertTrue(app.popovers.firstMatch.waitForExistence(timeout: 3))
+        attachScreenshot(app, named: "Details inspect from Process menu")
+    }
+
+    func testDetailsMenuForceQuitRevalidatesIdentityBeforeSignalling() {
+        let app = launchFixture(arguments: ["--ui-test-stale-target"])
+        element("navigation.item.details", in: app).click()
+        let process = row("details.process.410", in: "details.table", app: app)
+        XCTAssertTrue(process.waitForExistence(timeout: 3))
+        process.click()
+
+        openProcessMenu(in: app)
+        let force = app.menuItems.matching(identifier: "forceQuitSelectedProcess:").firstMatch
+        XCTAssertTrue(force.waitForExistence(timeout: 3))
+        force.click()
+        XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 3))
+        element("process.force-quit.confirm", in: app).click()
+
+        XCTAssertTrue(app.staticTexts["The selected process changed or exited. No process was terminated."]
+            .waitForExistence(timeout: 3))
+        app.sheets.firstMatch.buttons["OK"].click()
+    }
+
+    /// The "No processes match" empty-state title for `query`, whichever quote style the page uses.
+    private func noMatchTitle(containing query: String, in app: XCUIApplication) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(
+            format: "(label BEGINSWITH %@ AND label CONTAINS %@) OR (value BEGINSWITH %@ AND value CONTAINS %@)",
+            "No processes match", query, "No processes match", query)).firstMatch
+    }
+
+    private func openProcessMenu(in app: XCUIApplication) {
+        let menu = app.menuBars.menuBarItems["Process"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 3))
+        menu.click()
     }
 
     func testDetailsKeepsSelectedProcessAcrossSnapshotRefresh() {

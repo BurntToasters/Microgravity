@@ -462,6 +462,84 @@ final class UIStateTests: XCTestCase {
         XCTAssertTrue(menu.items.isEmpty, "a click outside any row leaves no menu items")
     }
 
+    /// Menu-bar Quit, Force Quit and Inspect on Details follow the selected row with the context menu's rules.
+    func testDetailsProcessMenuValidationFollowsTheSelectedRow() throws {
+        let (dependencies, store, _) = makeDependencies()
+        let base = try XCTUnwrap(store.latestSnapshot)
+        let ordinary = try XCTUnwrap(base.processes.first { $0.id.pid == 410 })
+        let rootOwned = makeMenuProcess(pid: 31_001, name: "Root Daemon", path: "/usr/libexec/rootd", ownerUID: 0, base: base)
+        let finder = makeMenuProcess(pid: 31_002, name: "Finder", path: FinderProcess.executablePath,
+                                     ownerUID: UInt32(getuid()), base: base)
+        let snapshot = copy(base, timestamp: base.timestamp, processes: base.processes + [rootOwned, finder])
+        let details = DetailsViewController(dependencies: dependencies, autosaveName: nil)
+        details.loadViewIfNeeded()
+        details.update(snapshot: snapshot)
+        let quit = NSMenuItem(title: "Quit Process", action: #selector(DetailsViewController.quitSelectedProcess(_:)), keyEquivalent: "")
+        let force = NSMenuItem(title: "Force Quit…", action: #selector(DetailsViewController.forceQuitSelectedProcess(_:)), keyEquivalent: "")
+        let inspect = NSMenuItem(title: "Inspect…", action: #selector(DetailsViewController.inspectSelectedProcess(_:)), keyEquivalent: "")
+        func states(_ page: DetailsViewController) -> [Bool] {
+            [page.validateUserInterfaceItem(quit), page.validateUserInterfaceItem(force),
+             page.validateUserInterfaceItem(inspect)]
+        }
+
+        XCTAssertEqual(states(details), [false, false, false], "no selected row disables all three")
+
+        details.selectProcess(identity: ordinary.id)
+        XCTAssertEqual(states(details), [true, true, true])
+        XCTAssertEqual(quit.title, "Quit Process")
+
+        details.selectProcess(identity: rootOwned.id)
+        XCTAssertEqual(states(details), [false, false, true], "a protected process keeps only Inspect")
+
+        details.selectProcess(identity: finder.id)
+        XCTAssertEqual(states(details), [true, false, true])
+        XCTAssertEqual(quit.title, "Relaunch Finder")
+
+        details.selectProcess(identity: ordinary.id)
+        XCTAssertEqual(states(details), [true, true, true])
+        XCTAssertEqual(quit.title, "Quit Process", "the title returns to Quit Process off Finder")
+
+        // The selected process exits: the selection clears, so nothing can act on a different process.
+        details.update(snapshot: copy(base, timestamp: base.timestamp,
+                                      processes: base.processes.filter { $0.id != ordinary.id }))
+        XCTAssertEqual(states(details), [false, false, false])
+
+        let noDependencies = DetailsViewController(autosaveName: nil)
+        noDependencies.loadViewIfNeeded()
+        noDependencies.update(snapshot: snapshot)
+        noDependencies.selectProcess(identity: ordinary.id)
+        XCTAssertEqual(states(noDependencies), [false, false, true], "without dependencies only Inspect remains")
+        noDependencies.selectProcess(identity: finder.id)
+        XCTAssertEqual(states(noDependencies), [false, false, true])
+    }
+
+    /// Details answers only the three selector names the Process menu shares with Processes.
+    func testDetailsImplementsOnlyTheSharedProcessMenuSelectors() {
+        let details = DetailsViewController(autosaveName: nil)
+        for action in [#selector(DetailsViewController.quitSelectedProcess(_:)),
+                       #selector(DetailsViewController.forceQuitSelectedProcess(_:)),
+                       #selector(DetailsViewController.inspectSelectedProcess(_:))] {
+            XCTAssertTrue(details.responds(to: action))
+        }
+        for name in ["showSelectedProcessInDetails:", "revealSelectedProcess:", "copySelectedPath:"] {
+            XCTAssertFalse(details.responds(to: NSSelectorFromString(name)), name)
+        }
+    }
+
+    private func makeMenuProcess(pid: Int32, name: String, path: String?, ownerUID: UInt32,
+                                 base: MonitoringSnapshot) -> ProcessSnapshot {
+        let zero = makeDiskProcess(pid: pid, name: name,
+                                   read: MetricReading(value: 0, unit: .bytesPerSecond, timestamp: base.timestamp),
+                                   write: MetricReading(value: 0, unit: .bytesPerSecond, timestamp: base.timestamp),
+                                   timestamp: base.timestamp)
+        return ProcessSnapshot(
+            id: zero.id, parentIdentity: nil, childIdentities: [], name: name, executablePath: path,
+            ownerUID: ownerUID, isCurrentUser: ownerUID == UInt32(getuid()), cpuPercent: zero.cpuPercent,
+            memoryBytes: zero.memoryBytes, diskReadBytesPerSecond: zero.diskReadBytesPerSecond,
+            diskWriteBytesPerSecond: zero.diskWriteBytesPerSecond, diskReadTotalBytes: zero.diskReadTotalBytes,
+            diskWriteTotalBytes: zero.diskWriteTotalBytes)
+    }
+
     func testSettingsFooterShowsTheBundleVersionWithAFallback() throws {
         XCTAssertEqual(SettingsViewController.versionText(infoDictionary: [
             "CFBundleShortVersionString": "0.2.0", "CFBundleVersion": "12"

@@ -39,6 +39,11 @@ final class MainToolbar: NSObject, NSToolbarDelegate {
         toolbar.autosavesConfiguration = false
     }
 
+    /// The current page's search item, or nil when the page has none (Performance, Settings).
+    var pageSearchItem: NSSearchToolbarItem? {
+        toolbar.items.lazy.compactMap { $0 as? NSSearchToolbarItem }.first
+    }
+
     /// Replaces the trailing page items. Call after the toolbar is attached to a window.
     func setPage(_ provider: PageToolbarProviding?) {
         pageProvider = provider

@@ -1,5 +1,5 @@
-VERSION=2.9.6
-COMMIT=ac2def288cbff5cfc7df3ffef6abdf45b72bcb0a
-SHA256=52bf9e88cdd972fc0c81501377a880e90d47031bd8ca5462488f843e2609e192
-SOURCE=https://github.com/sparkle-project/Sparkle/releases/download/2.9.6/Sparkle-2.9.6.tar.xz
-DATE=2026-11-08
+VERSION=2.11.1
+COMMIT=7653e0fd5fedeac1951de8059ca891396f8b808c
+SHA256=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
+SOURCE=https://github.com/sparkle-project/Sparkle/releases/download/2.11.1/Sparkle-2.11.1.tar.xz
+DATE=2026-12-24

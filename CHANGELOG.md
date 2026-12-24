@@ -21,7 +21,14 @@
 
 ## 0.3.3
 
-Release notes pending.
+- **Security:** The Sparkle updater is now 2.11.1, up from 2.9.6. This release contains no other app changes.
+- **Security:** Sparkle's installer rejects malformed delta updates that could write outside a memory buffer ([GHSA-gp69-q8j4-86h7](https://github.com/sparkle-project/Sparkle/security/advisories/GHSA-gp69-q8j4-86h7)). Microgravity ships full ZIP updates, not deltas.
+- **Security:** Sparkle's fix for a sandbox escape through its installer is included ([GHSA-rw5q-p75w-q253](https://github.com/sparkle-project/Sparkle/security/advisories/GHSA-rw5q-p75w-q253)). It affects sandboxed apps, and Microgravity is not sandboxed.
+- **Security:** Sparkle checks update signature data more strictly when passing it to its installer.
+- **Updates:** The installer finds the new version by the app's own name, so updating no longer depends on what the installed app file is called.
+- **Updates:** Download progress uses the size listed in the update feed when the server does not report one.
+- **Updates:** Checking for updates brings Microgravity to the front if another app is active.
+- **Updates:** Sparkle's update windows include revised translations, including Danish, Japanese, Brazilian and European Portuguese, and Chinese (Hong Kong).
 
 ## 0.3.2
 
